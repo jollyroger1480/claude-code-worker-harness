@@ -96,12 +96,93 @@ The workers are examples you edit. Turn one off with `"enabled": false`, and reo
 
 Treat free-worker output as a draft: read the diff, run the tests, and have `code-reviewer` check it before you call it done. Never send keys, private data or unpublished files to a free worker.
 
+## Remote workers (optional)
+
+A worker can run on another machine over ssh. Give it `"host"`: an ssh alias that logs in with a key. swarm uses `BatchMode=yes` and `ConnectTimeout=8`, so a password prompt counts as down. A `bin` or argv path that starts with `~/` means the remote home. The bundled config has two templates, `claude@worker1` and `agy@worker1`, which are off by default. To use one: set `host`, log in to that CLI on the remote machine, run `swarm --setup-host <host>`, and delete the `disabled` line.
+
+```bash
+swarm -w claude@worker1 -C ~/repo "Explain the retry logic in client.py"
+swarm -w claude@worker1 -C ~/repo --edit "Add a test for the empty-input case"
+swarm --setup-host worker1 --dry-run    # print the setup steps, run nothing
+```
+
+How a remote job runs:
+
+- **Check.** swarm checks `bin` on the host with `command -v`, once per run. If the host is unreachable or the bin is missing, the worker is skipped and the next one in the lane is tried. `swarm --probe` and `--dry-run` show the host.
+- **Run.** The argv runs in `~/swarm-jobs/<job>/` under `timeout`, `nice -n 10` and `ionice -c3`. Every argument is shell-quoted.
+- **Ship.** A job with `-C`, or any `--edit` job, first copies the dir there with rsync. Some files are left out:
+  - build junk: `node_modules`, `target`, `build`, `.venv`, `venv`, `__pycache__`, `.pytest_cache`;
+  - secret files: `.env*`, `*.env`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `credentials*`, `.netrc`, `.git-credentials`, `auth.json`, `*token*.json`, and ssh keys such as `id_rsa*`;
+  - any file over 50 MB.
+
+  The result row warns when a secret file was left out. Nothing is rsynced with `--delete`. A read job without `-C` ships nothing.
+- **Bring back.** An edit job snapshots the copy in a side git dir. When the worker is done, its change comes back as a `git diff --binary` patch. The patch is applied here only if `git apply --check` passes. Otherwise the result row names the saved patch file. Secret files never come back. The remote copy is deleted after the job.
+- **One level only.** `SWARM_DEPTH`, `SWARM_LEAF` and the worker's own `env` go on the remote command line. A `swarm` started there refuses to run (exit 3). The prompt starts with the worker's `prompt_prefix`. A remote worker without a prefix gets a default line that says it is a leaf worker. The Claude template also passes `--disallowedTools "Agent Task"`.
+- **Prompts are sent as is.** Keep keys and private data out of them.
+
+### Set up a leaf machine: `swarm --setup-host HOST`
+
+This makes HOST a leaf worker. Running it twice is safe. `--dry-run` prints each step's command and runs nothing. The steps, in order:
+
+1. **dirs**: creates `~/.agents/skills`, `~/.gemini/config`, `~/.local/bin` and `~/.local/share/swarm-leaf`. If `~/.claude/skills` is missing, it becomes a link to `~/.agents/skills`. If `~/.local/bin/claude` is missing or dangling, it is linked to the newest native Claude Code install.
+2. **skills**: copies `setup_host.skills_dir` (default `~/.claude/skills`, links resolved) to the host's `~/.agents/skills`. Secret files and any skill folder that matches a glob in `setup_host.skill_excludes` are left out. Exclude skills that hold account access or write to live systems. If the host's `~/.claude/skills` is a real folder, the skills are copied into it too.
+3. **leaf-files**: copies `swarm/leaf_guard.py` and `swarm/leaf_config.py` to `~/.local/share/swarm-leaf/`. `leaf_guard.py` is a standalone copy of the one-level guard that understands both the Claude Code and the agy hook format.
+4. **bin:NAME** (optional): handles each tool in `setup_host.bins` (default `rtk` and `tokensave`) that is installed here and has a different `--version` on the host:
+   - It is copied to `~/.local/bin/.NAME.swarm-new`, zstd-compressed when both ends have zstd, with `rsync --partial` over its own ssh connection.
+   - It is run there with `--version` before it replaces anything. If it does not run, the new copy is deleted, the host's own binary stays, and the step says `skipped`. One example is a build that uses AVX2 on a CPU without it: it dies with `SIGILL` (rc 132).
+   - A tool step never stops the run.
+5. **config**: `leaf_config.py` runs on the host and merges the configs. Every other key and hook is kept.
+   - The guard goes into `~/.claude/settings.json` (PreToolUse `Bash|Agent|Task`) and `~/.gemini/config/hooks.json` (group `swarm-leaf-guard`, on `run_command` and `invoke_subagent`).
+   - agy's skills entry goes into `~/.gemini/config/skills.json`.
+   - A tool is wired only if its check command runs on that host. That covers `rtk hook claude`, `rtk hook antigravity`, and the tokensave MCP server in `~/.claude.json` and `~/.gemini/config/mcp_config.json`.
+   - An empty file counts as `{}`. A symlinked config is updated at its target. A file that is not valid JSON is left alone, and the run fails.
+
+It never ships swarm, your swarm config, router hooks, agents or credentials. Logins stay on the host.
+
+### Optional: a local proxy for remote jobs
+
+Say you run a local API proxy here, for example [Headroom](https://github.com/chopratejas/headroom) on `http://127.0.0.1:8787`. Remote jobs can use it without the proxy being opened to the network. This is off by default. To turn it on:
+
+1. In the `headroom` block of the swarm config, set `"enabled": true` and point `url` at your proxy. `SWARM_HEADROOM_URL` overrides `url`.
+2. Give the worker `"headroom_env"`: the env var its CLI reads, such as `ANTHROPIC_BASE_URL`.
+
+For each job, swarm opens its own ssh connection with `-R 127.0.0.1:<port>:<proxy>` and `ExitOnForwardFailure=yes`, with no connection sharing. The port is `port_first + hash(job id) % port_count`. The env var is set to `http://127.0.0.1:<port>` for that job only.
+
+Before the worker starts, the host checks that `<port><health_path>` answers with `health_match`. This check is needed because sshd can bind the forward on `::1` alone and still report success, so a port someone else holds on `127.0.0.1` would otherwise go unnoticed. A bad port is retried on a new port, up to `tries` times. Then, or if the proxy is down here, the job runs direct. The `headroom` field in the result row says which happened.
+
+### Windows workers through WSL
+
+`swarm/wsl_ssh_proxy.py` lets a WSL distro on a Windows machine act as a worker, with no sshd listening inside WSL. The installer also puts it in `~/.local/share/swarm/`. For each connection, it logs in to the Windows OpenSSH server and starts `sshd -i` in the distro. Add this to your ssh config:
+
+```
+Host winbox-wsl
+    User you
+    ProxyCommand python3 ~/.local/share/swarm/wsl_ssh_proxy.py winbox Ubuntu-24.04
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%r@%h:%p
+    ControlPersist 15m
+    ConnectTimeout 8
+```
+
+`winbox` is your ssh alias for the Windows login. It needs key auth and the Windows OpenSSH server with its default `cmd.exe` shell. In the distro you need:
+
+- `openssh-server` installed;
+- your public key in `~/.ssh/authorized_keys`;
+- `wsl -d <distro> -u root` allowed.
+
+Sometimes WSL prints an error instead of the SSH banner. WSL1 does this when a start races the instance shutting down. The proxy then retries for up to 7 seconds. Then use `host: "winbox-wsl"` in a worker.
+
+WSL1 notes:
+
+- **Loader errors.** Some newer binaries fail to start on WSL1 with an exec-format or loader error, because WSL1's loader trips over their `PT_INTERP` program header. Start them through the dynamic loader instead. Use a wrapper script such as `exec /lib64/ld-linux-x86-64.so.2 /path/to/real-binary "$@"`, and point the worker's `bin` and argv at the wrapper.
+- **apt and systemd-sysusers (optional tip, at your own risk).** Package upgrades can fail in scripts that call `systemd-sysusers`, since WSL1 has no systemd. One workaround is `sudo dpkg-divert --local --rename --add /usr/bin/systemd-sysusers && sudo ln -s /bin/true /usr/bin/systemd-sysusers`. To undo it, remove the link, then run `sudo dpkg-divert --local --rename --remove /usr/bin/systemd-sysusers`.
+
 ## One level only
 
 Only the lead delegates. A worker does its one job and reports back; it does not start more workers or sub-agents. If it gets stuck, or the job turns out bigger than the brief, it stops and tells the lead what it found and what it needs. Chains of workers hiring workers burn usage and lose track of the goal.
 
 - **Agent files.** Every worker is told this in its prompt. `opus-worker` and `architect` also carry `disallowedTools: Agent, Task`; the other workers have a `tools:` list without them.
-- **Hook.** `hooks/guards/one-level-only.py` runs on Bash, Agent and Task. Claude Code adds `agent_id` to the hook input only for a sub-agent's tool calls, so for those calls the hook denies a new sub-agent and any Bash command that starts a worker: `swarm`, `grok-leaf`, `swarm-openai-chat`, `claude -p`, `agy -p`, `gemini -p`, `grok -p`, `codex exec`. A command that only mentions them (`grep swarm`, `echo "claude -p"`) is allowed. Add your own dispatcher names, comma-separated, in `HARNESS_LEAF_WORKERS`. The lead's own calls are never touched.
+- **Hook.** `hooks/guards/one-level-only.py` runs on Bash, Agent and Task. Claude Code adds `agent_id` to the hook input only for a sub-agent's tool calls, so for those calls the hook denies a new sub-agent and any Bash command that starts a worker: `swarm`, `grok-leaf`, `swarm-openai-chat`, `claude -p`, `agy -p`, `gemini -p`, `grok -p`, `codex exec`. A command that only mentions them (`grep swarm`, `echo "claude -p"`) is allowed. Add your own dispatcher names, comma-separated, in `HARNESS_LEAF_WORKERS`. The same file reads agy's hook format, which is how `swarm --setup-host` uses it on leaf machines. The lead's own calls are never touched.
 - **swarm.** Every worker swarm starts gets `SWARM_DEPTH=1` and `SWARM_LEAF=1` (an `agy` worker also gets `AGY_HARNESS_LEAF=1` for the agy harness). Inside such a job, `swarm` exits with code 3 and says "report back to the leader instead", and the hook treats a `claude -p` that swarm started as a worker.
 
 ## The wait-loop guard
@@ -114,6 +195,7 @@ Only the lead delegates. A worker does its one job and reports back; it does not
 - Python 3.9 or newer, standard library only.
 - Bash, coreutils (`timeout`, `tac`), `flock` from util-linux. On macOS install coreutils and util-linux from Homebrew.
 - Optional: the [Grok CLI](https://x.ai/cli) for the cheap lane, and any free workers you want `swarm` to use.
+- Optional, for remote workers: `ssh` and `rsync` here; `ssh`, `rsync`, `git`, `python3`, `timeout`, `nice` and `ionice` on the host; `zstd` on both ends to compress tool copies.
 
 ## Install
 
@@ -126,7 +208,7 @@ cd claude-code-worker-harness
 
 What it does:
 
-- Copies agents to `${CLAUDE_CONFIG_DIR:-~/.claude}/agents/`, hooks to `.../hooks/claude-harness/`, skills to `.../skills/`, and `grok-leaf`, `swarm` and `swarm-openai-chat` to `${HARNESS_BIN_DIR:-~/.local/bin}`.
+- Copies agents to `${CLAUDE_CONFIG_DIR:-~/.claude}/agents/`, hooks to `.../hooks/claude-harness/`, skills to `.../skills/`, and `grok-leaf`, `swarm` and `swarm-openai-chat` to `${HARNESS_BIN_DIR:-~/.local/bin}`. The swarm helpers `leaf_guard.py`, `leaf_config.py` and `wsl_ssh_proxy.py` go to `${XDG_DATA_HOME:-~/.local/share}/swarm/`.
 - Puts the example swarm config at `${XDG_CONFIG_HOME:-~/.config}/swarm/swarm.json` only if you have none. Your own swarm config is never overwritten or removed.
 - An existing file with different content is moved to `<file>.bak.<timestamp>` first. Identical files are skipped, so running it again is safe.
 - Adds the three hook entries from `settings.example.json` to your `settings.json` (after a backup) only if they are not there yet, plus `autoCompactEnabled` and `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW` only if you have not set them. A value you already have is never changed. Permissions are never changed; the ones in `settings.example.json` are examples to copy by hand if you want them.
@@ -184,7 +266,7 @@ To point at a grok binary that is not on `PATH`, set `GROK_BIN`.
 tests/run_all.sh
 ```
 
-It byte-compiles the Python, runs the router and guard tests (sample hook JSON in, decisions out), runs the swarm tests with fake workers and a throwaway local HTTP server (no real model is called), syntax-checks the shell scripts (and runs shellcheck if you have it), runs `install.sh` for real and with `--dry-run` and `--uninstall` against a throwaway HOME, and checks that `grok-leaf` fails cleanly with no grok installed. Nothing touches your real config.
+It byte-compiles the Python, runs the router and guard tests (sample hook JSON in, decisions out), runs the swarm tests with fake workers, fake `ssh` and `rsync`, and a throwaway local HTTP server (no real model or host is called; remote jobs and `--setup-host` run against a temp dir), syntax-checks the shell scripts (and runs shellcheck if you have it), runs `install.sh` for real and with `--dry-run` and `--uninstall` against a throwaway HOME, and checks that `grok-leaf` fails cleanly with no grok installed. Nothing touches your real config.
 
 ## Known issues and honest limits
 
@@ -196,6 +278,7 @@ It byte-compiles the Python, runs the router and guard tests (sample hook JSON i
 - **Proxies that compress your messages.** If Claude Code talks through a compression proxy (set via `ANTHROPIC_BASE_URL`), check whether it compresses user messages. With user-message compression on, older turns of your own text reach the model with words dropped, which looks like Claude misreading you. For Headroom, set `HEADROOM_COMPRESS_USER_MESSAGES=0` on the proxy and restart it. This harness does not need a proxy.
 - **Too many skills hide descriptions.** Claude Code caps the size of the skill listing. With a few hundred skills installed, some show with blank descriptions and are picked less often. Keep the skill folder lean.
 - **The cheap lane is only as good as its checks.** `grok-leaf`'s secret check is a tripwire, not a guarantee, and a cheap model's answer is a draft. The `lowtier` skill tells Claude to verify; a hurried session may still skip it.
+- **Remote jobs send prompts as is.** swarm does not scrub prompts for keys. It leaves secret files out of a ship, but anything you paste into the prompt reaches the host and the worker's model.
 - **Linux first.** Built and tested on Linux. macOS should work with GNU coreutils and flock installed; Windows is untested.
 
 ## Also uses or credits
@@ -215,4 +298,4 @@ License: MIT.
 
 ## Changes
 
-See [CHANGELOG.md](CHANGELOG.md). Latest: real reviewers, Opus cap for shared-pool leaders, the `swarm` free-worker dispatcher, and auto-compaction at 250K (2026-12-21).
+See [CHANGELOG.md](CHANGELOG.md). Latest: remote workers over ssh, `swarm --setup-host`, an optional proxy forward and a WSL helper; the one-level guard also reads agy's hook format (2026-12-21).

@@ -8,6 +8,8 @@ disallowedTools: Agent, Task
 
 Do the delegated code change. Return the result to the main thread.
 
+Testing: run the checks the brief names (or the tests that cover the files you changed) and stop when they pass. Do not widen into a full-suite or exploratory test sweep unless the brief asks; the leader runs the full suite once at the end.
+
 One level only: do the job yourself. Do not start sub-agents or other workers (swarm, claude -p, agy -p and the like). If you are stuck, or the job is bigger than the brief or different from it, stop and report back to the leader what you found and what you need.
 
 End your report with a read-back list: each path or record you changed and the command or file that proves it. The main session reads back every PASS before calling it done; a PASS that fails read-back is a FAIL.

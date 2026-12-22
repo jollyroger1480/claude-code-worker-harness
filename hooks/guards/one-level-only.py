@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Claude Code PreToolUse hook (Bash, Agent, Task): one level of delegation.
+"""PreToolUse hook for Claude Code (Bash, Agent, Task) and Antigravity agy (run_command,
+invoke_subagent): one level of delegation.
 
 Only the leader delegates. A worker does its one job and reports back; it does not start
 more workers or sub-agents. If it is stuck, or the job is bigger than the brief, it stops
@@ -18,7 +19,14 @@ For such a call this hook denies:
     HARNESS_LEAF_WORKERS. Text that only mentions them (`grep swarm`, `echo "claude -p"`)
     is allowed.
 
-The leader's own calls are untouched.
+The same file guards agy. Its hook input carries `toolCall` instead of `tool_name`; a call
+is a worker's call when SWARM_LEAF=1 or AGY_HARNESS_LEAF=1 is set, or when it comes from an
+agy sub-agent (`conversationId` differs from `rootConversationId`). For such a call it denies
+`invoke_subagent` and a `run_command` that starts a worker, in agy's {"decision": "deny"}
+shape. Extra names in AGY_HARNESS_LEAF_WORKERS count too.
+
+Standalone: stdlib only, no other harness file needed, so `swarm --setup-host` can ship it to
+a leaf host. The leader's own calls are untouched.
 """
 from __future__ import annotations
 
@@ -72,7 +80,7 @@ REASON = (
 
 
 def worker_names() -> set[str]:
-    extra = os.environ.get("HARNESS_LEAF_WORKERS", "")
+    extra = os.environ.get("HARNESS_LEAF_WORKERS", "") + "," + os.environ.get("AGY_HARNESS_LEAF_WORKERS", "")
     return WORKERS | {n.strip() for n in extra.split(",") if n.strip()}
 
 
@@ -270,6 +278,34 @@ def is_leaf(data: dict) -> bool:
     return bool(data.get("agent_id")) or os.environ.get("SWARM_LEAF") == "1"
 
 
+AGY_REASON = (
+    "One level only: a worker or sub-agent does not start more workers or sub-agents "
+    "(invoke_subagent, swarm, agy -p, claude -p and the like). Do the job yourself, or stop and "
+    "report back to the leader what you found and what you need."
+)
+
+
+def agy_is_leaf(data: dict) -> bool:
+    """agy: a swarm-launched job (SWARM_LEAF / AGY_HARNESS_LEAF) or a sub-agent conversation."""
+    if os.environ.get("SWARM_LEAF") == "1" or os.environ.get("AGY_HARNESS_LEAF") == "1":
+        return True
+    conv, root = data.get("conversationId"), data.get("rootConversationId")
+    return bool(conv and root and conv != root)
+
+
+def agy_main(data: dict) -> int:
+    call = data.get("toolCall") or {}
+    if not isinstance(call, dict) or not agy_is_leaf(data):
+        return 0
+    name = call.get("name")
+    args = call.get("args") or {}
+    command = str(args.get("CommandLine") or "") if isinstance(args, dict) else ""
+    if name == "invoke_subagent" or (name == "run_command" and starts_worker(command)):
+        json.dump({"decision": "deny", "reason": AGY_REASON}, sys.stdout)
+        sys.stdout.write("\n")
+    return 0
+
+
 def main() -> int:
     raw = sys.stdin.read()
     if not raw.strip():
@@ -278,6 +314,8 @@ def main() -> int:
         data = json.loads(raw)
     except ValueError:
         return 0
+    if isinstance(data, dict) and "toolCall" in data:
+        return agy_main(data)
     if not isinstance(data, dict) or not is_leaf(data):
         return 0
     tool = data.get("tool_name")

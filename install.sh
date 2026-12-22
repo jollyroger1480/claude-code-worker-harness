@@ -15,6 +15,8 @@
 #   bin     -> ${HARNESS_BIN_DIR:-$HOME/.local/bin}/grok-leaf, swarm, swarm-openai-chat
 #   swarm config -> ${XDG_CONFIG_HOME:-$HOME/.config}/swarm/swarm.json (only if you have none;
 #                   yours is never overwritten or removed)
+#   leaf files   -> ${XDG_DATA_HOME:-$HOME/.local/share}/swarm/ (leaf_guard.py, leaf_config.py,
+#                   wsl_ssh_proxy.py: what `swarm --setup-host` ships, and the WSL ssh helper)
 # with CFG=${CLAUDE_CONFIG_DIR:-$HOME/.claude}.
 #
 # Safety: an existing file that differs is moved to <file>.bak.<timestamp> before it is
@@ -28,6 +30,7 @@ BIN="${HARNESS_BIN_DIR:-$HOME/.local/bin}"
 STATE="$CFG/claude-harness"
 MANIFEST="$STATE/manifest.tsv"
 SWARM_CFG="${XDG_CONFIG_HOME:-$HOME/.config}/swarm/swarm.json"
+SWARM_DATA="${XDG_DATA_HOME:-$HOME/.local/share}/swarm"
 stamp="$(date +%Y%m%d-%H%M%S)"
 
 dry=0; uninstall=0; settings=1; grok=1; swarm=1
@@ -91,6 +94,7 @@ if [ "$uninstall" -eq 1 ]; then
   for d in "$CFG/hooks/claude-harness/model-router" "$CFG/hooks/claude-harness/guards" "$CFG/hooks/claude-harness"; do
     [ -d "$d" ] && run rmdir --ignore-fail-on-non-empty -- "$d"
   done
+  [ -d "$SWARM_DATA" ] && run rmdir --ignore-fail-on-non-empty -- "$SWARM_DATA"
   say "remove  $MANIFEST"
   run rm -f -- "$MANIFEST"
   run rmdir --ignore-fail-on-non-empty -- "$STATE" 2>/dev/null || true
@@ -116,6 +120,7 @@ if [ "$grok" -eq 1 ]; then place "$here/bin/grok-leaf" "$BIN/grok-leaf"; fi
 if [ "$swarm" -eq 1 ]; then
   place "$here/swarm/swarm.py" "$BIN/swarm"
   place "$here/swarm/swarm-openai-chat" "$BIN/swarm-openai-chat"
+  for f in leaf_guard.py leaf_config.py wsl_ssh_proxy.py; do place "$here/swarm/$f" "$SWARM_DATA/$f"; done
   if [ -e "$SWARM_CFG" ]; then
     say "keep    $SWARM_CFG (your own config)"
   else

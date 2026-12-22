@@ -28,13 +28,57 @@
       "argv_read": ["agy", "-p", "{prompt}", "--mode", "plan", "--add-dir", "{dir}"],
       "argv_edit": ["agy", "-p", "{prompt}", "--mode", "accept-edits", "--add-dir", "{dir}"],
       "note": "Uses your Antigravity plan quota. Set allowed to false to keep swarm off it."
+    },
+    "claude@worker1": {
+      "label": "Claude Code on another machine over ssh (template)",
+      "host": "worker1",
+      "bin": "~/.local/bin/claude",
+      "cost": "plan",
+      "allowed": true,
+      "prompt_prefix": "You are a leaf worker on a remote machine. Do the task yourself: do not start sub-agents, a swarm or any other worker. If you are stuck, say so in your answer.\n\n",
+      "argv_read": ["~/.local/bin/claude", "-p", "{prompt}", "--disallowedTools", "Agent Task"],
+      "argv_edit": ["~/.local/bin/claude", "-p", "{prompt}", "--disallowedTools", "Agent Task", "--permission-mode", "acceptEdits"],
+      "headroom_env": "ANTHROPIC_BASE_URL",
+      "disabled": "example: set host to an ssh alias that logs in with a key (BatchMode), log in to claude there, run swarm --setup-host <host>, then delete this line",
+      "note": "headroom_env only matters when the headroom block is enabled; otherwise the job talks to the API directly."
+    },
+    "agy@worker1": {
+      "label": "agy on another machine over ssh (template)",
+      "host": "worker1",
+      "bin": "~/.local/bin/agy",
+      "cost": "plan",
+      "allowed": true,
+      "prompt_prefix": "You are a leaf worker on a remote machine. Do the task yourself: do not start sub-agents, a swarm or any other worker. If you are stuck, say so in your answer.\n\n",
+      "argv_read": ["~/.local/bin/agy", "-p", "{prompt}", "--mode", "plan", "--add-dir", "{dir}"],
+      "argv_edit": ["~/.local/bin/agy", "-p", "{prompt}", "--mode", "accept-edits", "--add-dir", "{dir}"],
+      "env": {
+        "AGY_HARNESS_LEAF": "1"
+      },
+      "disabled": "example: set host, log in to agy there, run swarm --setup-host <host>, then delete this line",
+      "note": "agy has no switch to turn off invoke_subagent; the leaf guard that setup-host wires denies it, and the prompt prefix asks for leaf work."
     }
   },
   "lanes": {
-    "code": ["agent-cli", "agy"],
-    "review": ["agy", "agent-cli", "openai-compat"],
-    "research": ["agy", "openai-compat"],
-    "read": ["openai-compat", "agent-cli"],
-    "ideas": ["openai-compat", "agy"]
+    "code": ["agent-cli", "agy", "claude@worker1", "agy@worker1"],
+    "review": ["agy", "agent-cli", "openai-compat", "claude@worker1", "agy@worker1"],
+    "research": ["agy", "openai-compat", "claude@worker1", "agy@worker1"],
+    "read": ["openai-compat", "agent-cli", "claude@worker1", "agy@worker1"],
+    "ideas": ["openai-compat", "agy", "claude@worker1", "agy@worker1"]
+  },
+  "headroom": {
+    "_comment": "Optional. When enabled, a remote worker with headroom_env reaches the local proxy at url through an ssh reverse forward on the host's 127.0.0.1 (one port per job); health_path must answer with health_match through the forward, else the next port is tried, then the job runs direct.",
+    "enabled": false,
+    "url": "http://127.0.0.1:8787",
+    "health_path": "/health",
+    "health_match": "headroom-proxy",
+    "port_first": 20000,
+    "port_count": 10000,
+    "tries": 3
+  },
+  "setup_host": {
+    "_comment": "swarm --setup-host HOST: ships skills_dir (minus skill_excludes and secret files), the leaf guard, and each tool in bins that is installed here; then wires what runs there. Never ships swarm, this file or credentials.",
+    "skills_dir": "~/.claude/skills",
+    "skill_excludes": [],
+    "bins": ["rtk", "tokensave"]
   }
 }

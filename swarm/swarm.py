@@ -13,6 +13,8 @@ leader spawns those with the Agent tool (the router hook picks the agent).
   swarm --batch jobs.jsonl               {"kind":..,"prompt":..,"dir":..,"edit":..} per line, run in parallel
   swarm --probe [--live]                 which workers are available now
   swarm --dry-run ...                    print the plan, run nothing
+  swarm -w claude@worker1 -C ~/repo "..." a remote worker on another machine (over ssh)
+  swarm --setup-host worker1 [--dry-run] make a machine a leaf worker (skills, leaf guard, tools)
 
 Output: one JSON line per job (worker, status, seconds, output path, first 4000 chars).
 Full outputs: ~/.cache/swarm/runs/<run>/ (or $SWARM_CACHE). Runs older than 3 days are pruned.
@@ -26,20 +28,37 @@ One level only: every worker swarm starts gets SWARM_DEPTH=<depth+1> and SWARM_L
 environment (an agy worker also gets AGY_HARNESS_LEAF=1, which the agy harness hooks read).
 swarm refuses to run (exit 3) when SWARM_DEPTH is 1 or more, so a worker cannot start more
 workers; it reports back to the leader instead.
+
+Remote workers: a worker with "host" (an ssh alias) runs its argv over ssh (BatchMode,
+ConnectTimeout) at low priority (nice 10, ionice idle) under a remote timeout. Its bin is
+checked on the host once per run; an unreachable host is skipped and the lane falls through.
+A job with a dir (-C) or any edit job ships the dir to ~/swarm-jobs/<job>/ on the host with
+rsync (no build junk, no secret files); an edit job brings the change back as a git patch,
+applied here only if it applies cleanly. The remote copy is removed after. The leaf marks
+go on the remote command line, and the prompt gets the worker's prompt_prefix (by default a
+line telling the remote agent it is a leaf). Optional: "headroom_env" on a worker plus an
+enabled "headroom" block forwards a local proxy to the job over `ssh -R` (see README).
 """
 
 from __future__ import annotations
 
 import argparse
+import fcntl
+import fnmatch
+import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -56,6 +75,34 @@ DEAD_RE = re.compile(
     r"client is no longer supported|^\s*(?:error:?\s*)?(?:invalid api key|(?:401\s+)?unauthori[sz]ed\b))",
     re.I,
 )
+SSH = os.environ.get("SWARM_SSH", "ssh")
+RSYNC = os.environ.get("SWARM_RSYNC", "rsync")
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
+# Never shipped to a remote host (build junk); .git stays so diffs work.
+SHIP_EXCLUDES = ["node_modules/", "target/", "build/", ".venv/", "venv/", "__pycache__/", ".pytest_cache/"]
+# Secret files: never shipped, never brought back. id_rsa* etc., not id_* (that would drop id_utils.py).
+SECRET_FILES = [".env", ".env.*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "credentials*.json",
+                "*credentials*", ".netrc", ".git-credentials", "auth.json", "*token*.json",
+                "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*"]
+LEAF_PROMPT = ("You are a leaf worker on a remote machine. Do the task yourself: do not start "
+               "sub-agents, a swarm or any other worker. If you are stuck, say so in your answer.\n\n")
+_REMOTE: dict = {}
+_REMOTE_LOCK = threading.Lock()
+# Optional proxy forward (off unless swarm.json has "headroom": {"enabled": true}). A remote worker
+# with "headroom_env" then reaches the local proxy through `ssh -R` on a per-job port bound to the
+# host's 127.0.0.1 only; the env var it names is set to that address for the job.
+HEADROOM_DEFAULTS = {
+    "enabled": False,
+    "url": "http://127.0.0.1:8787",   # the local proxy (SWARM_HEADROOM_URL overrides)
+    "health_path": "/health",          # checked on the host, through the forward, before the job
+    "health_match": "headroom-proxy",  # text the health reply must contain
+    "port_first": 20000,               # remote ports: port_first + hash(job id) % port_count
+    "port_count": 10000,
+    "tries": 3,
+}
+FWD_FAIL_RE = re.compile(r"remote port forwarding failed|forwarding failed for listen port|SWARM_FWD_BAD", re.I)
+FWD_BAD_RC = 97
+
 KIND_RES = (
     ("review", re.compile(r"\b(review|audit|find bugs|critique|second opinion)\b", re.I)),
     ("code", re.compile(r"\b(implement|fix|patch|refactor|write (?:the )?code|add (?:a )?test)\b", re.I)),
@@ -147,7 +194,8 @@ def set_cooldown(name: str, seconds: int) -> None:
     path.write_text(str(time.time() + seconds))
 
 
-def available(name: str, cfg: dict) -> tuple[bool, str]:
+def available(name: str, cfg: dict, probe_remote: bool = True) -> tuple[bool, str]:
+    """(ok, why). probe_remote=False skips the ssh check of a remote worker (fast callers, hooks)."""
     w = cfg["workers"].get(name)
     if not w:
         return False, "unknown worker"
@@ -155,7 +203,7 @@ def available(name: str, cfg: dict) -> tuple[bool, str]:
         return False, f"disabled: {w['disabled']}"
     if w.get("enabled") is False:
         return False, "enabled: false"
-    if not shutil.which(os.path.expanduser(w["bin"])):
+    if not w.get("host") and not shutil.which(os.path.expanduser(w["bin"])):
         return False, "not installed"
     missing = [k for k in w.get("needs_env") or [] if not os.environ.get(k)]
     if missing:
@@ -167,45 +215,293 @@ def available(name: str, cfg: dict) -> tuple[bool, str]:
     left = cooling(name)
     if left:
         return False, f"cooldown {int(left)}s"
+    if w.get("host") and probe_remote:
+        ok, why, _ = remote_check(w["host"], w["bin"])
+        if not ok:
+            return False, why
     return True, "ok"
 
 
-def build_cmd(w: dict, prompt: str, edit: bool, workdir: str) -> tuple[list[str], dict]:
+def ssh_argv(host: str, command: str) -> list[str]:
+    return [SSH, *SSH_OPTS, host, "--", command]
+
+
+def remote_check(host: str, binary: str) -> tuple[bool, str, str]:
+    """(ok, why, remote $HOME), cached per (host, bin) for the run. Unreachable = not ok, never a crash."""
+    key = (host, binary)
+    with _REMOTE_LOCK:
+        if key in _REMOTE:
+            return _REMOTE[key]
+    target = '"$HOME"/' + shlex.quote(binary[2:]) if binary.startswith("~/") else shlex.quote(binary)
+    probe = 'printf "%s\\n" "$HOME"; command -v -- ' + target
+    try:
+        cp = subprocess.run(ssh_argv(host, probe), stdin=subprocess.DEVNULL, capture_output=True,
+                            text=True, timeout=25)
+        home = (cp.stdout.split("\n") or [""])[0].strip()
+        if cp.returncode == 255 or not home.startswith("/"):
+            res = (False, f"host {host} unreachable: {(cp.stderr or '').strip()[-120:]}", "")
+        elif cp.returncode != 0:
+            res = (False, f"not installed on {host}", home)
+        else:
+            res = (True, "ok", home)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        res = (False, f"host {host} unreachable: {exc}", "")
+    with _REMOTE_LOCK:
+        _REMOTE[key] = res
+    return res
+
+
+def worker_env(w: dict, edit: bool) -> dict:
+    """Extra env for a worker: its env, its env_<mode>, then the leaf marks (which always win)."""
+    extra = dict(w.get("env") or {})
+    extra.update(w.get(f"env_{'edit' if edit else 'read'}") or {})
+    extra.update(leaf_env(w))
+    return extra
+
+
+def build_cmd(w: dict, prompt: str, edit: bool, workdir: str, home: str = "") -> tuple[list[str], dict]:
+    """argv + env. home = the remote $HOME for a remote worker (a leading ~/ expands to it)."""
     mode = "edit" if edit else "read"
     argv = w.get(f"argv_{mode}") or w.get("argv_read")
     if not argv:
         raise ValueError(f"worker cannot {mode}")
     env = dict(os.environ)
-    env.update(w.get(f"env_{mode}") or {})
-    env.update(leaf_env(w))
-    vals = {"prompt": prompt, "dir": workdir}
+    env.update(worker_env(w, edit))
+    prefix = w.get("prompt_prefix", LEAF_PROMPT if w.get("host") else "")
+    vals = {"prompt": prefix + prompt, "dir": workdir}
+
+    def expand(a: str) -> str:
+        if home:
+            return home + a[1:] if a.startswith("~/") else a
+        return os.path.expanduser(a)
     # One pass, so a prompt that mentions {dir} is left alone.
-    out = [re.sub(r"\{(prompt|dir)\}", lambda m: vals[m[1]], os.path.expanduser(a)) for a in argv]
+    out = [re.sub(r"\{(prompt|dir)\}", lambda m: vals[m[1]], expand(a)) for a in argv]
     return out, env
 
 
-def run_one(name: str, cfg: dict, prompt: str, edit: bool, workdir: str, timeout: int, outdir: Path) -> dict:
-    w = cfg["workers"][name]
-    argv, env = build_cmd(w, prompt, edit, workdir)
-    start = time.time()
-    outfile = outdir / f"{name}-{os.getpid()}-{threading.get_ident()}-{time.monotonic_ns()}.txt"
+def remote_command(w: dict, argv: list[str], rdir: str, home: str, edit: bool, timeout: int,
+                   extra_env: dict | None = None) -> str:
+    """Shell line run on the host: cd to the job dir, remote timeout, nice 10 + ionice idle, leaf env."""
+    path = shlex.quote(f"{home}/.local/bin:{home}/bin") + ':"$PATH"'
+    head = ["timeout", "-k", "10", str(int(timeout)), "nice", "-n", "10", "ionice", "-c3", "env"]
+    env = {**worker_env(w, edit), **(extra_env or {})}
+    head += [f"{k}={v}" for k, v in env.items() if re.fullmatch(r"[A-Za-z_]\w*", k)]
+    return (f"cd {shlex.quote(rdir)} && export PATH={path} && exec "
+            + " ".join(shlex.quote(a) for a in head + argv))
+
+
+def headroom_cfg(cfg: dict) -> dict:
+    h = dict(HEADROOM_DEFAULTS)
+    h.update(cfg.get("headroom") or {})
+    if os.environ.get("SWARM_HEADROOM_URL"):
+        h["url"] = os.environ["SWARM_HEADROOM_URL"]
+    return h
+
+
+def headroom_addr(url: str) -> tuple[str, int] | None:
+    """(host, port) of the local proxy when it accepts a connection, else None."""
+    m = re.match(r"^https?://([^/:]+):(\d+)", url or "")
+    if not m:
+        return None
+    addr = (m.group(1), int(m.group(2)))
+    try:
+        with socket.create_connection(addr, timeout=1.5):
+            return addr
+    except OSError:
+        return None
+
+
+def fwd_port(jid: str, attempt: int, h: dict | None = None) -> int:
+    """Remote port for a job's forward: a hash of the job id, so concurrent jobs differ."""
+    h = h or HEADROOM_DEFAULTS
+    first, count = int(h["port_first"]), max(1, int(h["port_count"]))
+    return first + int(hashlib.sha256(f"{jid}:{attempt}".encode()).hexdigest(), 16) % count
+
+
+def fwd_check(port: int, h: dict | None = None) -> str:
+    """Remote preamble: 127.0.0.1:<port> must answer as the proxy before the worker starts. With
+    GatewayPorts=no sshd binds the forward on 127.0.0.1 and ::1 and calls it a success when only ::1
+    binds, so ExitOnForwardFailure misses a port someone else holds on 127.0.0.1."""
+    h = h or HEADROOM_DEFAULTS
+    url = shlex.quote(f"http://127.0.0.1:{port}{h['health_path']}")
+    match = shlex.quote(str(h["health_match"]))
+    return (f"if command -v curl >/dev/null && ! curl -s -m 5 {url} | grep -q -- {match}; then "
+            f"echo SWARM_FWD_BAD >&2; exit {FWD_BAD_RC}; fi; ")
+
+
+def ssh_fwd_argv(host: str, command: str, rport: int, local: tuple[str, int]) -> list[str]:
+    """ssh with a reverse forward host:127.0.0.1:rport -> local. Own connection (no mux), so the
+    forward dies with the job; ExitOnForwardFailure stops before the command runs if rport is taken."""
+    return [SSH, *SSH_OPTS, "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ExitOnForwardFailure=yes",
+            "-R", f"127.0.0.1:{rport}:{local[0]}:{local[1]}", host, "--", command]
+
+
+def launch_remote(host: str, w: dict, argv: list[str], rdir: str, home: str, edit: bool, timeout: int,
+                  jid: str, cwd: str, cfg: dict) -> tuple[str, int, str, dict]:
+    """Run the worker over ssh. With the headroom block enabled and "headroom_env" on the worker, the
+    job gets the local proxy through a reverse forward (that env var = http://127.0.0.1:<port> for this
+    job only); proxy down here or no free port = the job runs direct."""
+    h = headroom_cfg(cfg)
+    var = w.get("headroom_env") if h.get("enabled") else None
+    info: dict = {}
+    local = headroom_addr(h["url"]) if var else None
+    if var and not local:
+        info["headroom"] = "down here; ran direct"
+    if local:
+        tries = max(1, int(h["tries"]))
+        for attempt in range(tries):
+            port = fwd_port(jid, attempt, h)
+            cmd = fwd_check(port, h) + remote_command(w, argv, rdir, home, edit, timeout,
+                                                      {var: f"http://127.0.0.1:{port}"})
+            text, code, err = _run(ssh_fwd_argv(host, cmd, port, local), cwd, None, timeout + 30)
+            if code in (255, FWD_BAD_RC) and FWD_FAIL_RE.search(err):
+                continue
+            info["headroom"] = f"127.0.0.1:{port}"
+            return text, code, err, info
+        info["headroom"] = f"no free forward port after {tries} tries; ran direct"
+    text, code, err = _run(ssh_argv(host, remote_command(w, argv, rdir, home, edit, timeout)), cwd, None,
+                           timeout + 30)
+    return text, code, err, info
+
+
+def secret_files(local: str) -> list[str]:
+    """Files under local that match SECRET_FILES (excluded from the ship; the caller warns)."""
+    found = []
+    skip = {d.rstrip("/") for d in SHIP_EXCLUDES} | {".git"}
+    for root, dirs, files in os.walk(local):
+        dirs[:] = [d for d in dirs if d not in skip]
+        for f in files:
+            if any(fnmatch.fnmatch(f, pat) for pat in SECRET_FILES):
+                found.append(os.path.relpath(os.path.join(root, f), local))
+    return sorted(found)
+
+
+def rsync_argv(src: str, dest: str, excludes: list[str] | None = None, extra: list[str] | None = None) -> list[str]:
+    ex = [f"--exclude={p}" for p in (SHIP_EXCLUDES + SECRET_FILES if excludes is None else excludes)]
+    return [RSYNC, "-a", *(extra or []), "-e", shlex.join([SSH, *SSH_OPTS]), *ex, src, dest]
+
+
+def side_git(rdir: str) -> str:
+    """git against a side git dir next to the job dir, so a shipped repo's own .git is untouched."""
+    return f"git --git-dir={shlex.quote(rdir + '.git')} --work-tree=."
+
+
+def baseline_cmd(rdir: str) -> str:
+    """Remote: snapshot the shipped dir, so the patch holds only the worker's change."""
+    g = side_git(rdir)
+    excl = shlex.quote("\n".join(SHIP_EXCLUDES + SECRET_FILES) + "\n")
+    return (f"cd {shlex.quote(rdir)} && {g} init -q && printf %s {excl} > {shlex.quote(rdir + '.git/info/exclude')}"
+            f" && {g} add -A && {g} -c user.name=swarm -c user.email=swarm@localhost -c commit.gpgsign=false"
+            " commit -q --allow-empty -m base")
+
+
+def diff_cmd(rdir: str) -> str:
+    g = side_git(rdir)
+    return f"cd {shlex.quote(rdir)} && {g} add -A && {g} diff --cached --binary"
+
+
+def apply_patch(patch: Path, workdir: str) -> tuple[bool, str]:
+    """git apply in workdir (repo, repo subdir or plain dir). Applies only when --check passes."""
+    pre = subprocess.run(["git", "rev-parse", "--show-prefix"], cwd=workdir, capture_output=True, text=True)
+    base = ["git", "apply", "--whitespace=nowarn"]
+    if pre.returncode == 0 and pre.stdout.strip():
+        base.append(f"--directory={pre.stdout.strip()}")
+    chk = subprocess.run(base + ["--check", str(patch)], cwd=workdir, capture_output=True, text=True)
+    if chk.returncode != 0:
+        return False, (chk.stderr or chk.stdout).strip()[-300:]
+    done = subprocess.run(base + [str(patch)], cwd=workdir, capture_output=True, text=True)
+    return done.returncode == 0, (done.stderr or "").strip()[-300:]
+
+
+def _run(argv: list[str], cwd: str, env: dict | None, timeout: int) -> tuple[str, int, str]:
     # Own process group: on timeout the whole tree dies. A wrapper script that runs its
     # agent as a grandchild would survive a plain SIGKILL to the child and keep editing
     # while the fallback worker runs.
     proc = subprocess.Popen(
-        argv, cwd=workdir, env=env, stdin=subprocess.DEVNULL,
+        argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
     )
     try:
         out, err = proc.communicate(timeout=timeout)
-        text, code, err = (out or "").strip(), proc.returncode, (err or "").strip()
+        return (out or "").strip(), proc.returncode, (err or "").strip()
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         out, _ = proc.communicate()
-        text, code, err = (out or "").strip(), 124, "timeout"
+        return (out or "").strip(), 124, "timeout"
+
+
+def _ssh(host: str, command: str, timeout: int) -> subprocess.CompletedProcess:
+    return subprocess.run(ssh_argv(host, command), stdin=subprocess.DEVNULL, capture_output=True,
+                          text=True, timeout=timeout)
+
+
+def run_remote(name: str, w: dict, prompt: str, edit: bool, workdir: str, timeout: int, outdir: Path,
+               ship: bool, cfg: dict) -> tuple[str, int, str, dict]:
+    host = w["host"]
+    ok, why, home = remote_check(host, w["bin"])
+    if not ok:
+        raise OSError(why)
+    if ship:
+        real = os.path.realpath(workdir)
+        if real in ("/", os.path.realpath(Path.home())) or not os.path.isdir(real):
+            raise ValueError(f"will not ship {workdir} to {host} (home, / or missing); pass -C <project dir>")
+    jid = f"{time.strftime('%Y%m%d-%H%M%S')}-{re.sub(r'[^A-Za-z0-9._-]', '_', name)}-{uuid.uuid4().hex[:8]}"
+    rdir = f"{home}/swarm-jobs/{jid}"
+    extra: dict = {"host": host}
+    try:
+        mk = _ssh(host, f"mkdir -p {shlex.quote(rdir)} && chmod 700 {shlex.quote(home + '/swarm-jobs')}", 30)
+        if mk.returncode != 0:
+            raise OSError(f"{host}: mkdir failed: {mk.stderr.strip()[-120:]}")
+        if ship:
+            warn = secret_files(workdir)
+            if warn:
+                extra["warnings"] = [f"secret files not shipped: {', '.join(warn[:10])}"]
+            rs = subprocess.run(rsync_argv(workdir.rstrip("/") + "/", f"{host}:{rdir}/", extra=["--max-size=50m"]),
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
+            if rs.returncode != 0:
+                raise OSError(f"{host}: rsync failed rc={rs.returncode}: {rs.stderr.strip()[-120:]}")
+        if edit:
+            st = _ssh(host, baseline_cmd(rdir), 300)
+            if st.returncode != 0:
+                raise OSError(f"{host}: baseline failed: {st.stderr.strip()[-120:]}")
+        argv, _ = build_cmd(w, prompt, edit, rdir, home=home)
+        local_cwd = workdir if os.path.isdir(workdir) else str(Path.home())
+        text, code, err, info = launch_remote(host, w, argv, rdir, home, edit, timeout, jid, local_cwd, cfg)
+        extra.update(info)
+        if edit and code == 0 and text:
+            diff = _ssh(host, diff_cmd(rdir), 120)
+            if diff.returncode != 0:
+                extra.update(applied=False, patch_note=f"could not read the change: {diff.stderr.strip()[-200:]}")
+            elif not diff.stdout.strip():
+                extra.update(applied=False, patch_note="worker changed no files")
+            else:
+                patch = outdir / f"{jid}.patch"
+                patch.write_text(diff.stdout)
+                applied, note = apply_patch(patch, workdir)
+                extra.update(patch=str(patch), applied=applied,
+                             patch_note=f"applied to {workdir}" if applied else f"not applied: {note}")
+        return text, code, err, extra
+    finally:
+        try:
+            _ssh(host, f"rm -rf {shlex.quote(rdir)} {shlex.quote(rdir + '.git')}", 60)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+
+def run_one(name: str, cfg: dict, prompt: str, edit: bool, workdir: str, timeout: int, outdir: Path,
+            ship: bool = False) -> dict:
+    w = cfg["workers"][name]
+    start = time.time()
+    outfile = outdir / f"{name}-{os.getpid()}-{threading.get_ident()}-{time.monotonic_ns()}.txt"
+    extra: dict = {}
+    if w.get("host"):
+        text, code, err, extra = run_remote(name, w, prompt, edit, workdir, timeout, outdir, ship, cfg)
+    else:
+        argv, env = build_cmd(w, prompt, edit, workdir)
+        text, code, err = _run(argv, workdir, env, timeout)
     outfile.write_text(text + ("\n\n--- stderr ---\n" + err if err else ""))
     status = "ok" if code == 0 and text else "fail"
     if status == "ok" and len(text) < 2000 and DEAD_RE.search(text):
@@ -223,7 +519,7 @@ def run_one(name: str, cfg: dict, prompt: str, edit: bool, workdir: str, timeout
     return {
         "worker": name, "model": w.get("label", name), "status": status, "rc": code,
         "seconds": round(time.time() - start, 1), "output": str(outfile), "text": text[:4000],
-        "error": err[-500:] if status != "ok" else "",
+        "error": err[-500:] if status != "ok" else "", **extra,
     }
 
 
@@ -247,6 +543,8 @@ def do_job(job: dict, cfg: dict, args, outdir: Path) -> list[dict]:
     kind = job.get("kind") or guess_kind(prompt)
     edit = bool(job.get("edit"))
     workdir = os.path.expanduser(job.get("dir") or os.getcwd())
+    # A remote worker gets the files only when the job names a dir or may edit.
+    ship = bool(job.get("dir")) or edit
     try:
         fanout = max(1, int(job.get("fanout") or 1))
         timeout = int(job.get("timeout") or args.timeout)
@@ -265,12 +563,16 @@ def do_job(job: dict, cfg: dict, args, outdir: Path) -> list[dict]:
         if edit and not cfg["workers"][name].get("argv_edit"):
             skipped.append(f"{name}: cannot edit")
             continue
+        host = cfg["workers"][name].get("host")
         if args.dry_run:
-            results.append({"worker": name, "status": "planned", "kind": kind, "edit": edit})
+            row = {"worker": name, "status": "planned", "kind": kind, "edit": edit}
+            if host:
+                row.update(host=host, ship=ship)
+            results.append(row)
             continue
         try:
-            res = run_one(name, cfg, prompt, edit, workdir, timeout, outdir)
-        except (ValueError, OSError) as exc:
+            res = run_one(name, cfg, prompt, edit, workdir, timeout, outdir, ship=ship)
+        except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
             skipped.append(f"{name}: {exc}")
             continue
         res["kind"] = kind
@@ -297,10 +599,251 @@ def prune() -> None:
             shutil.rmtree(d, ignore_errors=True)
 
 
+# --- setup-host: make a machine a leaf worker -------------------------------------------------
+
+LEAF_DIR = ".local/share/swarm-leaf"  # under the host's $HOME: leaf guard + config merger
+LEAF_FILE_NAMES = ("leaf_guard.py", "leaf_config.py")
+LEAF_SSH = ["-o", "ControlMaster=no", "-o", "ControlPath=none"]  # big copies: own connection
+HOOK_PROBE = '{"tool_name":"Bash","tool_input":{"command":"git status"}}'
+SETUP_DEFAULTS = {
+    "skills_dir": "~/.claude/skills",  # local skills shipped to the host's ~/.agents/skills
+    "skill_excludes": [],              # skill folder globs never shipped (account or write skills)
+    "bins": ["rtk", "tokensave"],      # optional tools copied when present here and different there
+}
+
+
+def leaf_files() -> list[Path]:
+    """leaf_guard.py + leaf_config.py: next to this file (repo checkout or symlink install), else in
+    $XDG_DATA_HOME/swarm (a copied install). Missing = FileNotFoundError."""
+    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "swarm"
+    for d in (HERE, data):
+        files = [d / n for n in LEAF_FILE_NAMES]
+        if all(f.is_file() for f in files):
+            return files
+    raise FileNotFoundError(f"{' + '.join(LEAF_FILE_NAMES)} not found next to swarm or in {data}")
+
+
+def skill_names(src: Path, excludes: list[str]) -> tuple[list[str], list[str]]:
+    """(kept, dropped) skill dir names in src; dropped = matches an exclude glob."""
+    kept, dropped = [], []
+    if not src.is_dir():
+        return kept, dropped
+    for d in sorted(src.iterdir()):
+        if not d.is_dir():
+            continue
+        (dropped if any(fnmatch.fnmatch(d.name, pat) for pat in excludes) else kept).append(d.name)
+    return kept, dropped
+
+
+def local_bin(name: str) -> str:
+    """This machine's binary for a leaf tool ('' when absent)."""
+    home_bin = Path.home() / ".local" / "bin" / name
+    return str(home_bin) if home_bin.is_file() else (shutil.which(name) or "")
+
+
+def bin_version(path: str) -> str:
+    try:
+        cp = subprocess.run([path, "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                            timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return (cp.stdout.strip().splitlines() or [""])[0] if cp.returncode == 0 else ""
+
+
+def leaf_config_spec(bins: dict[str, str]) -> dict:
+    """What leaf_config.py merges on the host: the leaf guard for Claude Code and agy, agy's skills
+    entry, and (when shipped) rtk hooks and the tokensave MCP. Each tool entry carries "needs": a check
+    leaf_config.py runs on the host first, so a tool that does not run there is never wired.
+    No proxy URL (that is per job), no credentials."""
+    guard = "python3 -I {home}/" + LEAF_DIR + "/leaf_guard.py"
+    rtk = "{home}/.local/bin/rtk"
+    checks: dict = {}
+    claude_hooks = [{"event": "PreToolUse", "matcher": "Bash|Agent|Task", "command": guard, "timeout": 5}]
+    agy_groups: dict = {"swarm-leaf-guard": {"enabled": True, "PreToolUse": [
+        {"matcher": m, "hooks": [{"type": "command", "command": guard, "timeout": 5}]}
+        for m in ("run_command", "invoke_subagent")]}}
+    if "rtk" in bins:
+        checks["rtk-claude"] = {"argv": [rtk, "hook", "claude"], "stdin": HOOK_PROBE}
+        checks["rtk-antigravity"] = {"argv": [rtk, "hook", "antigravity"], "stdin": HOOK_PROBE}
+        claude_hooks.insert(0, {"event": "PreToolUse", "matcher": "Bash", "command": f"{rtk} hook claude",
+                                "needs": "rtk-claude"})
+        agy_groups["rtk-rewrite"] = {"needs": "rtk-antigravity", "enabled": True, "PreToolUse": [
+            {"matcher": "run_command", "hooks": [{"type": "command", "command": f"{rtk} hook antigravity",
+                                                  "timeout": 10}]}]}
+    files = [{"path": "~/.claude/settings.json", "kind": "claude-hooks", "hooks": claude_hooks},
+             {"path": "~/.gemini/config/hooks.json", "kind": "agy-hooks", "groups": agy_groups},
+             {"path": "~/.gemini/config/skills.json", "kind": "agy-skills",
+              "entries": [{"path": "~/.agents/skills"}]}]
+    if "tokensave" in bins:
+        checks["tokensave"] = {"argv": ["{home}/.local/bin/tokensave", "--version"]}
+        ts = {"command": "{home}/.local/bin/tokensave", "args": ["serve"]}
+        files += [{"path": "~/.claude.json", "kind": "mcp", "needs": "tokensave",
+                   "servers": {"tokensave": {"type": "stdio", **ts, "env": {}}}},
+                  {"path": "~/.gemini/config/mcp_config.json", "kind": "mcp", "needs": "tokensave",
+                   "servers": {"tokensave": ts}}]
+    return {"checks": checks, "files": files}
+
+
+def setup_cfg(cfg: dict) -> dict:
+    sh = dict(SETUP_DEFAULTS)
+    sh.update(cfg.get("setup_host") or {})
+    return sh
+
+
+def setup_host_steps(host: str, cfg: dict, bins: dict[str, str] | None = None) -> list[tuple[str, list[str]]]:
+    """Idempotent steps that make <host> a leaf worker.
+
+    Ships: the skills dir (minus skill_excludes and secret files) to ~/.agents/skills, linked from
+    ~/.claude/skills when that is missing; the standalone leaf guard + leaf_config.py to
+    ~/.local/share/swarm-leaf/; each configured tool (rtk, tokensave) when the host's --version
+    differs. Then leaf_config.py merges the guard, agy's skills entry and the tools that run there
+    into ~/.claude/settings.json, ~/.claude.json and ~/.gemini/config/*.json (other keys kept).
+    Never ships swarm, its config, the router hooks, agents or credentials."""
+    sh = setup_cfg(cfg)
+    src = Path(os.path.expanduser(str(sh["skills_dir"])))
+    _, dropped = skill_names(src, [str(x) for x in sh["skill_excludes"] or []])
+    ex = [f"--exclude=/{n}/" for n in dropped] + [f"--exclude={p}" for p in SECRET_FILES]
+    if bins is None:
+        bins = {n: v for n in sh["bins"] or [] if (pth := local_bin(n)) and (v := bin_version(pth))}
+    steps = [
+        ("dirs", ssh_argv(host, f"mkdir -p ~/.agents/skills ~/.gemini/config ~/.local/bin ~/{LEAF_DIR}/stage && "
+                                "{ [ -e ~/.claude/skills ] || { mkdir -p ~/.claude && ln -sfn ~/.agents/skills ~/.claude/skills; }; } && "
+                                # a native claude install without its ~/.local/bin link: link the newest version
+                                "{ [ -e ~/.local/bin/claude ] || { v=$(ls -1 ~/.local/share/claude/versions 2>/dev/null"
+                                " | sort -V | tail -n 1); [ -z \"$v\" ] || ln -sfn ~/.local/share/claude/versions/\"$v\""
+                                " ~/.local/bin/claude; }; }")),
+    ]
+    if src.is_dir():
+        steps += [
+            ("skills", rsync_argv(str(src) + "/", f"{host}:.agents/skills/", excludes=[], extra=["-L", *ex])),
+            ("claude-skills", ssh_argv(host, "if [ -d ~/.claude/skills ] && [ ! -L ~/.claude/skills ]; then "
+                                             "cp -a ~/.agents/skills/. ~/.claude/skills/; fi")),
+        ]
+    steps.append(("leaf-files", [RSYNC, "-a", "--chmod=F755", "-e", shlex.join([SSH, *SSH_OPTS]),
+                                 *[str(f) for f in leaf_files()], f"{host}:{LEAF_DIR}/"]))
+    for name, ver in bins.items():
+        steps.append((f"bin:{name}", ssh_argv(host, f'v=$(~/.local/bin/{name} --version 2>/dev/null | head -n 1); '
+                                                    f'[ "$v" = {shlex.quote(ver)} ] && echo HAVE_BIN || echo NEED_BIN; '
+                                                    "command -v zstd >/dev/null && echo HAS_ZSTD; true")))
+    steps.append(("config", ssh_argv(host, f"python3 ~/{LEAF_DIR}/leaf_config.py apply "
+                                           + shlex.quote(json.dumps(leaf_config_spec(bins), separators=(",", ":"))))))
+    return steps
+
+
+class BinDoesNotRun(Exception):
+    """This machine's build of a leaf tool does not run on the host (CPU features, arch, libc)."""
+
+
+def exit_reason(rc: int) -> str:
+    """Readable cause for a shell exit status of a binary that would not run."""
+    if rc > 128:
+        try:
+            sig = signal.Signals(rc - 128)
+        except ValueError:
+            return f"signal {rc - 128} rc={rc}"
+        return f"{sig.name} rc={rc}" + (", Illegal instruction" if sig == signal.SIGILL else "")
+    return {126: "cannot execute rc=126 (wrong arch or format?)", 127: "not found or no loader rc=127"}.get(
+        rc, f"rc={rc}")
+
+
+def ship_bin(host: str, name: str, want: str, remote_zstd: bool) -> tuple[int, str]:
+    """Copy this machine's <name> to the host's ~/.local/bin as .<name>.swarm-new (zstd-compressed when
+    both ends have zstd, resumable), test that it runs there (--version exits 0 and prints something),
+    and only then rename it over the old one. A build that does not run on the host is deleted, the
+    host's own binary stays, and BinDoesNotRun is raised. (rc, note)."""
+    src = local_bin(name)
+    stage = f"{LEAF_DIR}/stage"
+    new = f".local/bin/.{name}.swarm-new"
+    e = ["-e", shlex.join([SSH, *SSH_OPTS, *LEAF_SSH])]
+    if shutil.which("zstd") and remote_zstd:
+        st = os.stat(src)
+        zst = CACHE / "bins" / f"{name}-{st.st_size}-{int(st.st_mtime)}.zst"
+        zst.parent.mkdir(parents=True, exist_ok=True)
+        # Parallel setup-host runs share this cache: build under a lock, into a unique temp file.
+        with open(zst.parent / f".{name}.lock", "w") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            if not zst.exists():
+                for old in zst.parent.glob(f"{name}-*.zst"):
+                    if old != zst:
+                        old.unlink(missing_ok=True)
+                fd, tmp = tempfile.mkstemp(dir=zst.parent, prefix=f".{name}-", suffix=".tmp")
+                os.close(fd)
+                try:
+                    subprocess.run(["zstd", "-19", "-T0", "-q", "-f", src, "-o", tmp], check=True,
+                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=900)
+                    os.replace(tmp, zst)
+                finally:
+                    if os.path.exists(tmp):
+                        os.unlink(tmp)
+        copy = [RSYNC, "-a", "--partial", *e, str(zst), f"{host}:{stage}/{name}.zst"]
+        unpack = f"zstd -dqf ~/{stage}/{name}.zst -o ~/{new} && rm -f ~/{stage}/{name}.zst && "
+    else:
+        copy = [RSYNC, "-a", "-z", "--partial", *e, src, f"{host}:{new}"]
+        unpack = ""
+    cp = subprocess.run(copy, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3600)
+    if cp.returncode != 0:
+        return cp.returncode, f"copy failed: {cp.stderr.strip()[-200:]}"
+    # Test run before the rename: exit 3 + NORUN <rc> when the new build cannot run there.
+    fin = _ssh(host, unpack + f"chmod 755 ~/{new} && "
+                              f"{{ t=$(~/{new} --version </dev/null 2>/dev/null); r=$?; "
+                              f'if [ "$r" -ne 0 ] || [ -z "$t" ]; then rm -f ~/{new}; echo "NORUN $r"; exit 3; fi; }} && '
+                              f"mv -f ~/{new} ~/.local/bin/{name} && ~/.local/bin/{name} --version | head -n 1", 300)
+    got = fin.stdout.strip()
+    if fin.returncode == 3 and got.startswith("NORUN "):
+        parts = got.split()
+        r = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else -1
+        raise BinDoesNotRun("no version output, rc=0" if r == 0 else exit_reason(r))
+    if fin.returncode != 0 or got != want:
+        return 1, f"after copy: rc={fin.returncode} version={got!r} want={want!r} {fin.stderr.strip()[-120:]}"
+    return 0, f"copied, now {got}"
+
+
+def setup_host(host: str, cfg: dict, dry_run: bool) -> int:
+    """Run the setup steps in order. A bin:<name> step never stops the later ones (a tool that cannot
+    be copied or does not run there is reported and skipped; config then leaves it unwired)."""
+    try:
+        steps = setup_host_steps(host, cfg)
+    except FileNotFoundError as exc:
+        print(json.dumps({"step": "leaf-files", "rc": 1, "err": str(exc)}), flush=True)
+        return 1
+    rows, rc = [], 0
+    for label, argv in steps:
+        if dry_run:
+            rows.append({"step": label, "argv": argv})
+            continue
+        try:
+            cp = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=900)
+        except (OSError, subprocess.SubprocessError) as exc:
+            cp = subprocess.CompletedProcess(argv, 1, "", str(exc))
+        row = {"step": label, "rc": cp.returncode, "err": cp.stderr.strip()[-200:]}
+        if label == "config":
+            row["out"] = cp.stdout.strip().splitlines()
+        if label.startswith("bin:") and cp.returncode == 0:
+            name = label[4:]
+            if "NEED_BIN" in cp.stdout:
+                try:
+                    row["rc"], row["note"] = ship_bin(host, name, bin_version(local_bin(name)), "HAS_ZSTD" in cp.stdout)
+                except BinDoesNotRun as exc:
+                    row["rc"], row["note"] = 0, f"skipped: local build does not run on {host} ({exc})"
+                except (OSError, subprocess.SubprocessError) as exc:
+                    row["rc"], row["note"] = 1, f"copy failed: {exc}"
+            else:
+                row["note"] = "current"
+        rows.append(row)
+        if row["rc"] != 0:
+            rc = 1
+            if not label.startswith("bin:"):
+                break
+    for row in rows:
+        print(json.dumps(row), flush=True)
+    return rc
+
+
 def main(argv: list[str] | None = None) -> int:
     if depth() >= 1:
         print(REFUSED, file=sys.stderr)
         return 3
+    _REMOTE.clear()
     p = argparse.ArgumentParser(prog="swarm", description=__doc__.split("\n\n")[0])
     p.add_argument("prompt", nargs="*")
     p.add_argument("-k", "--kind", choices=["code", "review", "research", "read", "ideas"])
@@ -314,18 +857,29 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--probe", action="store_true")
     p.add_argument("--live", action="store_true", help="with --probe: send each worker a one-line test prompt")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--setup-host", metavar="HOST",
+                   help="make HOST a leaf worker: skills, leaf guard, optional rtk/tokensave (never swarm or config)")
     args = p.parse_args(argv)
     cfg = load()
+
+    if args.setup_host:
+        return setup_host(args.setup_host, cfg, args.dry_run)
 
     if args.probe:
         outdir = CACHE / "runs" / ("probe-" + time.strftime("%Y%m%d-%H%M%S"))
         def probe(name: str) -> dict:
             ok, why = available(name, cfg)
-            row = {"worker": name, "available": ok, "why": why, "cost": cfg["workers"][name].get("cost")}
+            w = cfg["workers"][name]
+            row = {"worker": name, "available": ok, "why": why, "cost": w.get("cost")}
+            if w.get("host"):
+                row["host"] = w["host"]
             if ok and args.live:
                 outdir.mkdir(parents=True, exist_ok=True)
-                res = run_one(name, cfg, "Reply with the single word OK.", False, str(Path.home()),
-                              min(args.timeout, 120), outdir)
+                try:
+                    res = run_one(name, cfg, "Reply with the single word OK.", False, str(Path.home()),
+                                  min(args.timeout, 120), outdir)
+                except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                    res = {"status": "fail", "seconds": 0, "error": str(exc)}
                 row.update(available=res["status"] == "ok", why=f"live {res['status']} {res['seconds']}s "
                            + (res["error"][:100] if res["status"] != "ok" else ""))
             return row

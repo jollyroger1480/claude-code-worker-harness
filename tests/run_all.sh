@@ -27,6 +27,10 @@ done
 step "router and guard tests"
 if python3 -I tests/test_router.py 2>&1 | tail -3; then ok "unittest"; else bad "unittest"; fi
 
+step "shared files"
+cmp -s hooks/guards/one-level-only.py swarm/leaf_guard.py && ok "swarm/leaf_guard.py = hooks/guards/one-level-only.py" \
+  || bad "swarm/leaf_guard.py and hooks/guards/one-level-only.py differ (keep them identical)"
+
 step "one-level guard tests"
 if python3 -I tests/test_one_level.py 2>&1 | tail -3; then ok "unittest"; else bad "unittest"; fi
 
@@ -48,7 +52,7 @@ h="$tmp/home"; mkdir -p "$h/.claude/agents"
 printf '{"theme":"dark","autoCompactEnabled":false,"hooks":{"Stop":[{"hooks":[{"type":"command","command":"true"}]}]}}\n' > "$h/.claude/settings.json"
 echo "my own architect" > "$h/.claude/agents/architect.md"
 before="$(find "$h" -type f | wc -l)"
-export XDG_CONFIG_HOME="$h/.config"
+export XDG_CONFIG_HOME="$h/.config" XDG_DATA_HOME="$h/.local/share"
 HOME="$h" CLAUDE_CONFIG_DIR='' HARNESS_BIN_DIR="$h/bin" ./install.sh --dry-run >/dev/null || bad "dry-run exit code"
 [ "$(find "$h" -type f | wc -l)" -eq "$before" ] && ok "dry-run changed nothing" || bad "dry-run wrote files"
 HOME="$h" CLAUDE_CONFIG_DIR='' HARNESS_BIN_DIR="$h/bin" ./install.sh >/dev/null || bad "install exit code"
@@ -57,6 +61,10 @@ n_hooks() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); prin
 [ -x "$h/bin/grok-leaf" ] && ok "grok-leaf installed" || bad "grok-leaf missing"
 [ -x "$h/bin/swarm" ] && [ -x "$h/bin/swarm-openai-chat" ] && ok "swarm installed" || bad "swarm missing"
 [ -f "$h/.config/swarm/swarm.json" ] && ok "example swarm config installed" || bad "swarm config missing"
+cmp -s swarm/leaf_guard.py "$h/.local/share/swarm/leaf_guard.py" && [ -f "$h/.local/share/swarm/leaf_config.py" ] \
+  && [ -f "$h/.local/share/swarm/wsl_ssh_proxy.py" ] && ok "setup-host leaf files installed" || bad "leaf files missing"
+HOME="$h" SWARM_CACHE="$tmp/swarm-cache" "$h/bin/swarm" --setup-host worker1 --dry-run 2>/dev/null | grep -q '"step": "leaf-files"' \
+  && ok "installed swarm finds its leaf files" || bad "installed swarm --setup-host --dry-run failed"
 python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["autoCompactEnabled"] is False and d["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"]=="250000"' "$h/.claude/settings.json" \
   && ok "auto-compact window added, user's autoCompactEnabled kept" || bad "auto-compact settings wrong"
 SWARM_CACHE="$tmp/swarm-cache" "$h/bin/swarm" --dry-run -w agy "hello" >/dev/null 2>&1; rc=$?
@@ -82,6 +90,7 @@ python3 -I -c 'import json,sys; assert json.load(open(sys.argv[1]))["theme"]=="d
   && ok "other settings kept" || bad "other settings lost"
 [ ! -e "$h/bin/grok-leaf" ] && ok "grok-leaf removed" || bad "grok-leaf left behind"
 [ ! -e "$h/bin/swarm" ] && ok "swarm removed" || bad "swarm left behind"
+[ ! -e "$h/.local/share/swarm/leaf_guard.py" ] && ok "leaf files removed" || bad "leaf files left behind"
 grep -q '"workers":{}' "$h/.config/swarm/swarm.json" && ok "user's swarm config kept" || bad "swarm config overwritten or removed"
 
 step "grok-leaf without grok"

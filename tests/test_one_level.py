@@ -106,6 +106,22 @@ class HookTests(unittest.TestCase):
         self.assertEqual(run_hook({"tool_name": "Agent", "tool_input": {"prompt": "x"}}, leaf)["permissionDecision"], "deny")
         self.assertEqual(run_hook(bash("ls", agent_id=None), leaf), {})
 
+    def test_agy_hook_format(self) -> None:
+        def agy(name: str, cmd: str = "", env: dict | None = None, conv: tuple | None = None) -> dict:
+            p: dict = {"toolCall": {"name": name, "args": {"CommandLine": cmd}}}
+            if conv:
+                p.update(conversationId=conv[0], rootConversationId=conv[1])
+            e = {k: v for k, v in os.environ.items() if k not in ("SWARM_LEAF", "AGY_HARNESS_LEAF")}
+            e.update(env or {})
+            out = subprocess.run([sys.executable, "-I", str(HOOK)], input=json.dumps(p),
+                                 capture_output=True, text=True, env=e, check=True).stdout
+            return json.loads(out) if out.strip() else {}
+        self.assertEqual(agy("invoke_subagent", env={"AGY_HARNESS_LEAF": "1"})["decision"], "deny")
+        self.assertEqual(agy("run_command", "claude -p hi", env={"SWARM_LEAF": "1"})["decision"], "deny")
+        self.assertEqual(agy("run_command", "swarm x", conv=("child", "root"))["decision"], "deny")
+        self.assertEqual(agy("run_command", "git status", env={"SWARM_LEAF": "1"}), {})
+        self.assertEqual(agy("invoke_subagent", conv=("root", "root")), {})
+
     def test_bad_input_never_blocks(self) -> None:
         for raw in ("", "not json", "[1,2]"):
             res = subprocess.run([sys.executable, "-I", str(HOOK)], input=raw, capture_output=True, text=True)
