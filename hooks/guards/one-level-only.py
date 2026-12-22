@@ -41,7 +41,28 @@ WRAPPERS = {"nice", "ionice", "timeout", "env", "sudo", "nohup", "setsid", "exec
             "time", "stdbuf", "xargs", "chrt", "taskset"}
 SHELLS = {"sh", "bash", "zsh", "dash"}
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-WRAPPER_ARG = re.compile(r"^(-.*|\d+(\.\d+)?[smhd]?)$")
+WRAPPER_ARG = re.compile(r"^\d+(\.\d+)?[smhd]?$")
+# Wrapper options that take a value (`sudo -u me cmd`), and plain arguments a wrapper takes
+# before its command (`timeout 5m cmd`, `taskset 0x3 cmd`, `chrt 10 cmd`).
+WRAPPER_OPTS = {
+    "sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "-r", "-t", "-T", "-U", "--user", "--group", "--host",
+             "--prompt", "--chdir", "--role", "--type", "--command-timeout", "--other-user", "--close-from"},
+    "env": {"-u", "--unset", "-C", "--chdir"},
+    "xargs": {"-a", "-I", "-n", "-P", "-d", "-E", "-L", "-s", "--arg-file", "--delimiter", "--max-args",
+              "--max-procs", "--max-lines", "--max-chars", "--eof"},
+    "timeout": {"-s", "-k", "--signal", "--kill-after"},
+    "nice": {"-n", "--adjustment"},
+    "ionice": {"-c", "-n", "-p", "-P", "-u", "--class", "--classdata", "--pid", "--pgid", "--uid"},
+    "chrt": {"-T", "-P", "-D", "--sched-runtime", "--sched-period", "--sched-deadline"},
+    "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
+    "exec": {"-a"},
+}
+WRAPPER_POSITIONAL = {"timeout": 1, "taskset": 1, "chrt": 1}
+# Shell keywords that can stand before a command (`do cmd`, `then cmd`, `! cmd`).
+SHELL_KEYWORDS = {"if", "then", "else", "elif", "while", "until", "do", "!"}
+SHELL_C = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
+REDIRECT = re.compile(r"^[0-9]*(?:[<>]+&?|&>>?)(\S*)$")
+HEREDOC = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|\\?([A-Za-z0-9_.+-]+))")
 
 REASON = (
     "One level only: a worker or sub-agent does not start more workers or sub-agents "
@@ -104,25 +125,126 @@ def segments(cmd: str) -> list[str]:
     return [s for s in out if s.strip()]
 
 
+def strip_heredocs(cmd: str) -> str:
+    """Drop here-document bodies (`<<WORD` up to the line equal to WORD); they are data, not commands.
+
+    A body with no closing line is kept, so a stray `<<` never hides the rest of the command.
+    """
+    out: list[str] = []
+    pending: list[tuple[str, bool]] = []
+    quote, arith = "", 0
+    i, n = 0, len(cmd)
+    while i < n:
+        c = cmd[i]
+        if quote:
+            out.append(c)
+            if c == "\\" and quote == '"' and i + 1 < n:
+                out.append(cmd[i + 1])
+                i += 2
+                continue
+            if c == quote:
+                quote = ""
+            i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            out.append(cmd[i:i + 2])
+            i += 2
+            continue
+        if c in "'\"":
+            quote = c
+        elif cmd.startswith("((", i):
+            arith += 1
+            out.append("((")
+            i += 2
+            continue
+        elif cmd.startswith("))", i) and arith:
+            arith -= 1
+            out.append("))")
+            i += 2
+            continue
+        elif cmd.startswith("<<<", i):
+            out.append("<<<")
+            i += 3
+            continue
+        elif cmd.startswith("<<", i) and not arith:
+            m = HEREDOC.match(cmd, i)
+            if m:
+                word = next(g for g in m.groups()[1:] if g is not None)
+                pending.append((word, m.group(1) == "-"))
+                out.append(m.group(0))
+                i = m.end()
+                continue
+        elif c == "\n" and pending:
+            j, closed = i + 1, True
+            for word, dash in pending:
+                while True:
+                    if j >= n:
+                        closed = False
+                        break
+                    e = cmd.find("\n", j)
+                    e = n if e < 0 else e
+                    line, j = cmd[j:e], e + 1
+                    if (line.lstrip("\t") if dash else line) == word:
+                        break
+                if not closed:
+                    break
+            pending = []
+            if closed:
+                out.append("\n")
+                i = j
+                continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def starts_worker(cmd: str, _depth: int = 0) -> bool:
     """True when any simple command in `cmd` runs a worker (command position only)."""
     workers = worker_names()
-    for seg in segments(cmd):
+    for seg in segments(strip_heredocs(cmd)):
         try:
             toks = shlex.split(seg, comments=True)
         except ValueError:
             toks = seg.split()
-        i = 0
-        while i < len(toks):
-            if ASSIGN.match(toks[i]):
+        i, lookup, nested = 0, False, []
+        while i < len(toks) and not lookup:
+            t = toks[i]
+            if ASSIGN.match(t) or t in SHELL_KEYWORDS:
                 i += 1
                 continue
-            if toks[i].rsplit("/", 1)[-1] in WRAPPERS:
-                i += 1
-                while i < len(toks) and (WRAPPER_ARG.match(toks[i]) or ASSIGN.match(toks[i])):
+            r = REDIRECT.match(t)
+            if r:
+                i += 1 if r.group(1) else 2
+                continue
+            w = t.rsplit("/", 1)[-1]
+            if w not in WRAPPERS:
+                break
+            i += 1
+            opts, pos = WRAPPER_OPTS.get(w, set()), WRAPPER_POSITIONAL.get(w, 0)
+            while i < len(toks):
+                a = toks[i]
+                if a == "--":
                     i += 1
-                continue
-            break
+                    break
+                if w == "command" and re.match(r"^-[A-Za-z]*[vV]", a):
+                    lookup = True  # `command -v name` only looks the name up
+                    break
+                if w == "env" and a in ("-S", "--split-string") and i + 1 < len(toks):
+                    nested.append(toks[i + 1])
+                    i += 2
+                    continue
+                if a in opts:
+                    i += 2
+                    continue
+                if (a.startswith("-") and a != "-") or ASSIGN.match(a) or (not pos and WRAPPER_ARG.match(a)):
+                    i += 1
+                    continue
+                break
+            i += pos
+        if lookup:
+            continue
+        if _depth < 3 and any(starts_worker(n, _depth + 1) for n in nested):
+            return True
         if i >= len(toks):
             continue
         base = toks[i].rsplit("/", 1)[-1]
@@ -135,9 +257,11 @@ def starts_worker(cmd: str, _depth: int = 0) -> bool:
             rest = [a for a in args if not a.startswith("-")]
             if rest and rest[0].rsplit("/", 1)[-1] in workers | {"swarm.py"}:
                 return True
-        if base in SHELLS and "-c" in args and _depth < 3:
-            k = args.index("-c")
-            if k + 1 < len(args) and starts_worker(args[k + 1], _depth + 1):
+        if base == "eval" and _depth < 3 and starts_worker(" ".join(args), _depth + 1):
+            return True
+        if base in SHELLS and _depth < 3:
+            k = next((j for j, a in enumerate(args) if SHELL_C.match(a)), -1)
+            if 0 <= k < len(args) - 1 and starts_worker(args[k + 1], _depth + 1):
                 return True
     return False
 
@@ -160,7 +284,8 @@ def main() -> int:
     if tool in ("Agent", "Task"):
         blocked = True
     elif tool == "Bash":
-        blocked = starts_worker(str((data.get("tool_input") or {}).get("command") or ""))
+        tool_input = data.get("tool_input") or {}
+        blocked = isinstance(tool_input, dict) and starts_worker(str(tool_input.get("command") or ""))
     else:
         blocked = False
     if blocked:
