@@ -51,6 +51,8 @@ class SwarmTests(unittest.TestCase):
         self.env.start()
         swarm.CACHE = self.tmp / "cache"
         os.environ.pop("INVOCATION_ID", None)
+        for var in ("SWARM_DEPTH", "SWARM_LEAF", "AGY_HARNESS_LEAF"):
+            os.environ.pop(var, None)
         self.load = mock.patch.object(swarm, "load", return_value=self.cfg)
         self.load.start()
 
@@ -65,6 +67,35 @@ class SwarmTests(unittest.TestCase):
         with redirect_stdout(buf):
             swarm.main(list(argv))
         return [json.loads(line) for line in buf.getvalue().splitlines()]
+
+    def test_refuses_inside_a_swarm_job(self) -> None:
+        for value in ("1", "2", "junk"):
+            with self.subTest(depth=value), mock.patch.dict(os.environ, {"SWARM_DEPTH": value}):
+                err, out = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), mock.patch.object(sys, "stderr", err):
+                    rc = swarm.main(["-w", "d", "hello"])
+                self.assertEqual(rc, 3)
+                self.assertIn("already inside a swarm job; report back to the leader", err.getvalue())
+                self.assertEqual(out.getvalue(), "")
+
+    def test_depth_zero_or_unset_runs(self) -> None:
+        with mock.patch.dict(os.environ, {"SWARM_DEPTH": "0"}):
+            self.assertEqual(self.run_swarm("-w", "d", "x")[0]["status"], "ok")
+        self.assertEqual(self.run_swarm("-w", "d", "x")[0]["status"], "ok")
+
+    def test_workers_are_marked_as_leaves(self) -> None:
+        show = fake("show", 'echo "depth=$SWARM_DEPTH leaf=$SWARM_LEAF agy=${AGY_HARNESS_LEAF:-unset}"', self.tmp)
+        self.cfg["workers"]["d"]["argv_read"] = [show, "{prompt}"]
+        rows = self.run_swarm("-w", "d", "x")
+        self.assertEqual(rows[0]["text"], "depth=1 leaf=1 agy=unset")
+
+    def test_agy_worker_also_gets_the_agy_leaf_mark(self) -> None:
+        self.assertEqual(swarm.leaf_env({"bin": "agy", "argv_read": ["agy", "-p", "{prompt}"]})["AGY_HARNESS_LEAF"], "1")
+        self.assertEqual(swarm.leaf_env({"bin": "/opt/x/bin/agy"}).get("AGY_HARNESS_LEAF"), "1")
+        self.assertNotIn("AGY_HARNESS_LEAF", swarm.leaf_env({"bin": "my-agent", "argv_read": ["my-agent"]}))
+        # A worker's own env cannot clear the marks.
+        _, env = swarm.build_cmd({"argv_read": ["x"], "env_read": {"SWARM_LEAF": "0", "SWARM_DEPTH": "0"}}, "p", False, "/tmp")
+        self.assertEqual((env["SWARM_LEAF"], env["SWARM_DEPTH"]), ("1", "1"))
 
     def test_guess_kind(self) -> None:
         self.assertEqual(swarm.guess_kind("review this diff"), "review")

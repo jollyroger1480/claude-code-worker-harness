@@ -27,6 +27,9 @@ done
 step "router and guard tests"
 if python3 -I tests/test_router.py 2>&1 | tail -3; then ok "unittest"; else bad "unittest"; fi
 
+step "one-level guard tests"
+if python3 -I tests/test_one_level.py 2>&1 | tail -3; then ok "unittest"; else bad "unittest"; fi
+
 step "swarm tests"
 if SWARM_CACHE="$tmp/swarm-cache" python3 -I tests/test_swarm.py 2>&1 | tail -3; then ok "unittest"; else bad "unittest"; fi
 
@@ -50,7 +53,7 @@ HOME="$h" CLAUDE_CONFIG_DIR='' HARNESS_BIN_DIR="$h/bin" ./install.sh --dry-run >
 [ "$(find "$h" -type f | wc -l)" -eq "$before" ] && ok "dry-run changed nothing" || bad "dry-run wrote files"
 HOME="$h" CLAUDE_CONFIG_DIR='' HARNESS_BIN_DIR="$h/bin" ./install.sh >/dev/null || bad "install exit code"
 n_hooks() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sum(len(g["hooks"]) for v in d.get("hooks",{}).values() for g in v))' "$h/.claude/settings.json"; }
-[ "$(n_hooks)" -eq 4 ] && ok "3 hooks added next to the existing one" || bad "hook count after install: $(n_hooks)"
+[ "$(n_hooks)" -eq 5 ] && ok "4 hooks added next to the existing one" || bad "hook count after install: $(n_hooks)"
 [ -x "$h/bin/grok-leaf" ] && ok "grok-leaf installed" || bad "grok-leaf missing"
 [ -x "$h/bin/swarm" ] && [ -x "$h/bin/swarm-openai-chat" ] && ok "swarm installed" || bad "swarm missing"
 [ -f "$h/.config/swarm/swarm.json" ] && ok "example swarm config installed" || bad "swarm config missing"
@@ -58,15 +61,20 @@ python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["autoCo
   && ok "auto-compact window added, user's autoCompactEnabled kept" || bad "auto-compact settings wrong"
 SWARM_CACHE="$tmp/swarm-cache" "$h/bin/swarm" --dry-run -w agy "hello" >/dev/null 2>&1; rc=$?
 [ "$rc" -le 1 ] && ok "installed swarm runs (rc $rc)" || bad "installed swarm failed: rc $rc"
+SWARM_DEPTH=1 SWARM_CACHE="$tmp/swarm-cache" "$h/bin/swarm" --dry-run -w agy "hello" >/dev/null 2>&1; rc=$?
+[ "$rc" -eq 3 ] && ok "installed swarm refuses inside a swarm job" || bad "expected exit 3 inside a swarm job, got $rc"
 echo '{"workers":{},"lanes":{"ideas":[]}}' > "$h/.config/swarm/swarm.json"
 ls "$h/.claude/agents/"architect.md.bak.* >/dev/null 2>&1 && ok "existing agent backed up" || bad "no backup of existing agent"
 out="$(HOME="$h" CLAUDE_CONFIG_DIR='' HARNESS_BIN_DIR="$h/bin" ./install.sh)"
 echo "$out" | grep -q '^install ' && bad "second run reinstalled files" || ok "second run is a no-op"
-[ "$(n_hooks)" -eq 4 ] && ok "no duplicate hooks" || bad "hook count after rerun: $(n_hooks)"
+[ "$(n_hooks)" -eq 5 ] && ok "no duplicate hooks" || bad "hook count after rerun: $(n_hooks)"
 # The installed hooks must run from their installed location.
 echo '{"tool_name":"Agent","tool_input":{"description":"read the log","prompt":"read x","subagent_type":"general-purpose"}}' \
   | HOME="$h" MODEL_ROUTER_STATE_DIR="$tmp/state" python3 "$h/.claude/hooks/claude-harness/model-router/guard_agent_model.py" \
   | grep -q routine-worker && ok "installed guard routes to routine-worker" || bad "installed guard did not route"
+echo '{"tool_name":"Bash","agent_id":"a1","tool_input":{"command":"swarm -k code hi"}}' \
+  | python3 -I "$h/.claude/hooks/claude-harness/guards/one-level-only.py" \
+  | grep -q '"deny"' && ok "installed one-level guard denies a sub-agent swarm call" || bad "installed one-level guard did not deny"
 HOME="$h" CLAUDE_CONFIG_DIR='' HARNESS_BIN_DIR="$h/bin" ./install.sh --uninstall >/dev/null || bad "uninstall exit code"
 [ "$(cat "$h/.claude/agents/architect.md")" = "my own architect" ] && ok "backup restored" || bad "backup not restored"
 [ "$(n_hooks)" -eq 1 ] && ok "only the user's own hook remains" || bad "hook count after uninstall: $(n_hooks)"

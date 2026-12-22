@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-21: one level of delegation, latest-model aliases
+
+- **One level only.** Workers do their one job and report back to the lead; they never start more workers or sub-agents. If they are stuck or the job is bigger than the brief, they stop and say what they found and what they need. The new hook `hooks/guards/one-level-only.py` (Bash, Agent and Task) denies a sub-agent's new sub-agent and any Bash command that starts a worker (`swarm`, `grok-leaf`, `claude -p`, `agy -p` and similar); text that only mentions them is allowed. `install.sh` wires it into `settings.json` and `--uninstall` removes it.
+- **Agent files.** Every worker states the rule; `opus-worker` and `architect` get `disallowedTools: Agent, Task`.
+- **swarm marks its workers.** Each worker gets `SWARM_DEPTH=1` and `SWARM_LEAF=1` (plus `AGY_HARNESS_LEAF=1` for `agy`), and `swarm` exits with code 3 when it is started inside a swarm job.
+- **Model aliases.** Worker files and `routing.json` use `opus`, `sonnet` and `haiku`, which Claude Code maps to the latest model of each family. The Opus cap sets `opus`.
+- **Read-only workers can load skills.** `quick-worker`, `routine-worker` and both reviewers have `Skill` in their `tools:` list.
+- **Tests.** New `tests/test_one_level.py`; the swarm tests cover the depth refusal and the worker marks; `run_all.sh` checks the installed hook and the installed swarm refusal.
+
+Existing installs: run `install.sh` again.
+
 ## 2026-12-21: real reviewers, Opus cap, free-worker swarm, auto-compact at 250K
 
 - **Real reviewers.** `code-reviewer` and `security-reviewer` are now read-only Opus agents (effort `high`, tools `Read, Grep, Glob, Bash`) that check every finding against the file. They replace the stubs that pointed at the `ocr` CLI; `ocr` is gone from the harness. Review jobs route to them, checked before execution, so "review this patch" is a review. A job that opens with an edit verb ("Fix the code-review findings") still goes to `opus-worker`.

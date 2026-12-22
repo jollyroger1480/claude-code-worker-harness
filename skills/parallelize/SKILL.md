@@ -64,6 +64,8 @@ A Claude sub-agent spawn is routed by the model-router PreToolUse hook
 - Do N independent, substantial subtasks sequentially in the main context when they can fan out.
 - Spawn an agent for a handful of tool calls or a lookup whose target you already know.
 - Use a map-reduce barrier when a pipeline (no barrier) would finish faster.
+- Let a worker start more workers. Only the lead delegates; a worker that is stuck or
+  finds a bigger job reports back instead (see "One level only" in the README).
 
 ## ALWAYS
 - Name the dependency shape first, then pick fan-out, pipeline or map-reduce.

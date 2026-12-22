@@ -21,6 +21,11 @@ Config: $SWARM_CONFIG, else ~/.config/swarm/swarm.json, else swarm.json next to 
 A worker is skipped when it is disabled (or "enabled": false), its bin is not on PATH, a variable in its
 needs_env is unset, its cost is not "free" and it is not marked allowed, or it is on a
 cooldown. Workers marked oauth refuse to run under systemd or cron.
+
+One level only: every worker swarm starts gets SWARM_DEPTH=<depth+1> and SWARM_LEAF=1 in its
+environment (an agy worker also gets AGY_HARNESS_LEAF=1, which the agy harness hooks read).
+swarm refuses to run (exit 3) when SWARM_DEPTH is 1 or more, so a worker cannot start more
+workers; it reports back to the leader instead.
 """
 
 from __future__ import annotations
@@ -43,6 +48,7 @@ CACHE = Path(os.environ.get("SWARM_CACHE", Path.home() / ".cache" / "swarm"))
 QUOTA_RE = re.compile(
     r"(quota|rate.?limit|resource.?exhausted|429|usage limit|too many requests|exceeded)", re.I
 )
+REFUSED = "swarm: refused, already inside a swarm job; report back to the leader instead"
 RESET_RE = re.compile(r"resets? in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", re.I)
 # A reply that is really an error, even with exit 0 (key rejected, no balance, dead client).
 DEAD_RE = re.compile(
@@ -56,6 +62,27 @@ KIND_RES = (
     ("research", re.compile(r"\b(research|compare|look up|search the web|docs for)\b", re.I)),
     ("read", re.compile(r"\b(read|summari[sz]e|explain|what does)\b", re.I)),
 )
+
+
+def depth() -> int:
+    """How deep in swarm jobs this process is (0 = started by the leader). Junk counts as 1."""
+    raw = os.environ.get("SWARM_DEPTH", "").strip()
+    if not raw:
+        return 0
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 1
+
+
+def leaf_env(w: dict) -> dict:
+    """Environment marks for a worker: it is a leaf and must not start more workers."""
+    env = {"SWARM_DEPTH": str(depth() + 1), "SWARM_LEAF": "1"}
+    names = {Path(os.path.expanduser(str(w.get("bin") or ""))).name}
+    names |= {Path(os.path.expanduser(str(a))).name for a in (w.get("argv_read") or [])[:1]}
+    if "agy" in names:
+        env["AGY_HARNESS_LEAF"] = "1"
+    return env
 
 
 def config_path() -> Path:
@@ -150,6 +177,7 @@ def build_cmd(w: dict, prompt: str, edit: bool, workdir: str) -> tuple[list[str]
         raise ValueError(f"worker cannot {mode}")
     env = dict(os.environ)
     env.update(w.get(f"env_{mode}") or {})
+    env.update(leaf_env(w))
     vals = {"prompt": prompt, "dir": workdir}
     # One pass, so a prompt that mentions {dir} is left alone.
     out = [re.sub(r"\{(prompt|dir)\}", lambda m: vals[m[1]], os.path.expanduser(a)) for a in argv]
@@ -270,6 +298,9 @@ def prune() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if depth() >= 1:
+        print(REFUSED, file=sys.stderr)
+        return 3
     p = argparse.ArgumentParser(prog="swarm", description=__doc__.split("\n\n")[0])
     p.add_argument("prompt", nargs="*")
     p.add_argument("-k", "--kind", choices=["code", "review", "research", "read", "ideas"])

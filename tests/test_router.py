@@ -56,12 +56,12 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(tuple(row["role"] for row in rows), POST_ORDER)
         models = {row["role"]: row.get("model") for row in rows}
         self.assertEqual(models["commander"], "claude-mythos-5-2")
-        self.assertEqual(models["execution"], "claude-opus-5-5")
-        self.assertEqual(models["architect"], "claude-opus-5-5")
-        self.assertEqual(models["review"], "claude-opus-5-5")
+        self.assertEqual(models["execution"], "opus")
+        self.assertEqual(models["architect"], "opus")
+        self.assertEqual(models["review"], "opus")
         self.assertNotIn("tool", rows[3])
-        self.assertEqual(models["read"], "claude-sonnet-5-5")
-        self.assertEqual(models["lookup"], "claude-haiku-5-5")
+        self.assertEqual(models["read"], "sonnet")
+        self.assertEqual(models["lookup"], "haiku")
         self.assertEqual(models["outsource"], "")
         self.assertIn("2122212822138650873", load_routing()["post"])
 
@@ -86,6 +86,12 @@ class AgentFileTests(unittest.TestCase):
             tools = {t.strip() for t in front["tools"].split(",")}
             self.assertFalse(tools & {"Edit", "Write", "NotebookEdit"}, name)
             self.assertNotIn("ocr ", (ROOT / "agents" / f"{name}.md").read_text())
+            self.assertIn("Skill", tools, name)
+
+    def test_agent_models_are_latest_aliases(self) -> None:
+        for path in sorted((ROOT / "agents").glob("*.md")):
+            self.assertIn(agent_front(path)["model"].strip(), {"opus", "sonnet", "haiku"}, path.name)
+        self.assertEqual(load_routing()["subagent_model_cap"]["cap_to"], "opus")
 
 
 class GuardTests(unittest.TestCase):

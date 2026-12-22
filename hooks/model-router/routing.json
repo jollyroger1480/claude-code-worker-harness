@@ -3,11 +3,11 @@
   "source": "https://x.com/everyday_1123/status/2122192621099741497",
   "workflow": [
     {"role": "commander", "where": "main", "model": "claude-mythos-5-2"},
-    {"role": "execution", "subagent_types": ["opus-worker"], "model": "claude-opus-5-5"},
-    {"role": "architect", "subagent_types": ["architect"], "model": "claude-opus-5-5"},
-    {"role": "review", "subagent_types": ["code-reviewer", "security-reviewer"], "model": "claude-opus-5-5"},
-    {"role": "read", "subagent_types": ["routine-worker"], "model": "claude-sonnet-5-5"},
-    {"role": "lookup", "subagent_types": ["quick-worker"], "model": "claude-haiku-5-5"},
+    {"role": "execution", "subagent_types": ["opus-worker"], "model": "opus"},
+    {"role": "architect", "subagent_types": ["architect"], "model": "opus"},
+    {"role": "review", "subagent_types": ["code-reviewer", "security-reviewer"], "model": "opus"},
+    {"role": "read", "subagent_types": ["routine-worker"], "model": "sonnet"},
+    {"role": "lookup", "subagent_types": ["quick-worker"], "model": "haiku"},
     {"role": "outsource", "subagent_types": ["lowtier"], "model": "", "lane": "skill"}
   ],
   "expensive_markers": ["opus", "fable", "mythos"],
@@ -17,7 +17,7 @@
   "context_limit_tokens": 250000,
   "subagent_model_cap": {
     "pool_markers": ["fable", "mythos"],
-    "cap_to": "claude-opus-5-5",
+    "cap_to": "opus",
     "why": "Fable and Mythos share one usage pool with a Fable/Mythos leader; sub-agents run on Opus unless the prompt has OPUS-REASON:."
   }
 }

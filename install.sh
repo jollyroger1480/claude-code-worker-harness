@@ -130,7 +130,7 @@ merge_settings add
 if [ "$dry" -eq 0 ]; then
   echo
   echo "Done. Next steps:"
-  echo "  1. Edit the model: lines in $CFG/agents/*.md to model ids your account offers."
+  echo "  1. Check the model: lines in $CFG/agents/*.md (aliases opus, sonnet, haiku by default)."
   echo "  2. Start a new Claude Code session (hooks load at start)."
   [ "$swarm" -eq 1 ] && echo "  3. Edit the workers in $SWARM_CFG, then run: swarm --probe"
   case ":$PATH:" in *":$BIN:"*) ;; *) echo "  4. Add $BIN to PATH to use grok-leaf and swarm." ;; esac

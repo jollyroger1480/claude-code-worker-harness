@@ -25,17 +25,19 @@ Every `Agent` (or `Task`) call goes through one PreToolUse hook, `hooks/model-ro
 | Role | Worker (`agents/*.md`) | Default model | Effort | Tools | Gets |
 |---|---|---|---|---|---|
 | Lead | the main session | your session model | your session level | all | planning, judgment, final checks |
-| Execution | `opus-worker` | `claude-opus-5-5` | `medium` | all | code changes, file edits, running a task |
-| Architecture | `architect` | `claude-opus-5-5` | `xhigh` | all | design decisions, plan reviews |
-| Review | `code-reviewer`, `security-reviewer` | `claude-opus-5-5` | `high` | read-only | review a diff, a patch or a worker's code |
-| Read | `routine-worker` | `claude-sonnet-5-5` | `low` | read-only | read a document or log and report back |
-| Lookup | `quick-worker` | `claude-haiku-5-5` | `low` | read-only | status, grep, where-is questions |
+| Execution | `opus-worker` | `opus` | `medium` | all | code changes, file edits, running a task |
+| Architecture | `architect` | `opus` | `xhigh` | all | design decisions, plan reviews |
+| Review | `code-reviewer`, `security-reviewer` | `opus` | `high` | read-only | review a diff, a patch or a worker's code |
+| Read | `routine-worker` | `sonnet` | `low` | read-only | read a document or log and report back |
+| Lookup | `quick-worker` | `haiku` | `low` | read-only | status, grep, where-is questions |
 | Free workers | `swarm` (outside Claude) | whatever you configure | - | per worker | bounded leaf jobs: tests, drafts, summaries, second-opinion reviews |
 | Cheap lane | `lowtier` skill + `bin/grok-leaf` | Grok CLI, or any CLI you plug in | low | none | short self-contained chores, image prompts |
 
 Each worker file pins a reasoning effort (`effort:` in its frontmatter, one of `low`, `medium`, `high`, `xhigh`, `max`), so lookups and reads do not think as hard as design work. Without it a worker on a different model than the session does not take the session level and runs at that model's default. Change the line to taste; a single call can still pass its own `effort`, and the `CLAUDE_CODE_EFFORT_LEVEL` environment variable overrides all of it.
 
-The reviewers and the two cheap workers have a `tools:` line with no Edit or Write, so they cannot change files. The reviewers are told to confirm each finding against the file and drop what they cannot confirm.
+The worker files use the aliases `opus`, `sonnet` and `haiku`, which Claude Code resolves to the latest model of that family, so they do not go stale when a new version ships. Pin a full model id in the `model:` line if you need a fixed version.
+
+The reviewers and the two cheap workers have a `tools:` line with no Edit or Write, so they cannot change files. The line includes `Skill`, so they can still load skills. The reviewers are told to confirm each finding against the file and drop what they cannot confirm.
 
 Rules the guard applies:
 
@@ -94,7 +96,15 @@ The workers are examples you edit. Turn one off with `"enabled": false`, and reo
 
 Treat free-worker output as a draft: read the diff, run the tests, and have `code-reviewer` check it before you call it done. Never send keys, private data or unpublished files to a free worker.
 
-## The other guard
+## One level only
+
+Only the lead delegates. A worker does its one job and reports back; it does not start more workers or sub-agents. If it gets stuck, or the job turns out bigger than the brief, it stops and tells the lead what it found and what it needs. Chains of workers hiring workers burn usage and lose track of the goal.
+
+- **Agent files.** Every worker is told this in its prompt. `opus-worker` and `architect` also carry `disallowedTools: Agent, Task`; the other workers have a `tools:` list without them.
+- **Hook.** `hooks/guards/one-level-only.py` runs on Bash, Agent and Task. Claude Code adds `agent_id` to the hook input only for a sub-agent's tool calls, so for those calls the hook denies a new sub-agent and any Bash command that starts a worker: `swarm`, `grok-leaf`, `swarm-openai-chat`, `claude -p`, `agy -p`, `gemini -p`, `grok -p`, `codex exec`. A command that only mentions them (`grep swarm`, `echo "claude -p"`) is allowed. Add your own dispatcher names, comma-separated, in `HARNESS_LEAF_WORKERS`. The lead's own calls are never touched.
+- **swarm.** Every worker swarm starts gets `SWARM_DEPTH=1` and `SWARM_LEAF=1` (an `agy` worker also gets `AGY_HARNESS_LEAF=1` for the agy harness). Inside such a job, `swarm` exits with code 3 and says "report back to the leader instead", and the hook treats a `claude -p` that swarm started as a worker.
+
+## The wait-loop guard
 
 `hooks/guards/no-self-matching-wait-loops.py` blocks a Bash command that waits on `pgrep -f` or `pkill -f` with a pattern that also matches the waiting shell itself. Such a loop never ends, because it keeps finding its own command line. The hook suggests waiting on a PID or using the bracket trick (`[m]yjob.py`).
 
@@ -123,7 +133,7 @@ What it does:
 - `--no-settings` skips `settings.json` so you can merge it yourself. `--no-grok-lane` skips `grok-leaf`. `--no-swarm` skips `swarm`.
 - `./install.sh --uninstall` removes what it installed, puts the backups back and takes its hook entries out of `settings.json`. The auto-compact settings and your swarm config stay.
 
-Then edit the `model:` line in each `agents/*.md` to model ids your account offers (the defaults above may not exist on your plan), edit the workers in your swarm config and run `swarm --probe`, and start a new Claude Code session so the hooks load.
+The `model:` lines use the aliases `opus`, `sonnet` and `haiku`; change one only if your plan lacks that family or you want a fixed version. Then edit the workers in your swarm config and run `swarm --probe`, and start a new Claude Code session so the hooks load.
 
 ## Add a worker
 
@@ -178,7 +188,7 @@ It byte-compiles the Python, runs the router and guard tests (sample hook JSON i
 
 ## Known issues and honest limits
 
-- **Model ids are examples.** The defaults are the ids this was built with. Check them against your account before use; a wrong id makes the sub-agent call fail.
+- **Model aliases follow the latest release.** `opus`, `sonnet` and `haiku` move to a new version when one ships, which can change cost and behaviour. Pin a full id in the agent file if you need a fixed version; a wrong id makes the sub-agent call fail.
 - **Rerouted calls are auto-approved.** When the guard rewrites a call it answers `allow`, which skips the permission prompt for that Agent call. If you want to approve each spawn yourself, change the final `emit("allow", ...)` in `guard_agent_model.py` to `"ask"`.
 - **The classifier is keyword based.** It reads the description and the start of the prompt. Odd phrasing can land a job on the wrong worker; `OPUS-REASON:` and an explicit `subagent_type` override it.
 - **The token count is an estimate.** It comes from the last usage block in the transcript, so the first prompt of a session and very large tool outputs can make it lag one turn.
