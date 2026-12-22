@@ -1,0 +1,208 @@
+# Claude Code Worker Harness
+
+![A ship's helm linked to six lit workbenches: one lead, many workers](assets/hero.jpg)
+
+A small set of Claude Code hooks, agents, skills and one dispatcher that make the main Claude session act as a lead. The lead keeps the planning and judgment and hands each job to the worker tier that suits it: code changes to an execution worker, design to an architect, long reads to a cheaper read worker, lookups to the cheapest one. Code and security reviews go to real read-only reviewer agents that check every finding against the file. When the lead runs on a shared-pool model (Fable or Mythos), its sub-agents are capped at Opus so they do not eat the lead's pool. Bounded leaf jobs can go to free workers outside Claude through `swarm`, with fallback when one is down or out of quota. A context hook pairs with Claude Code's own auto-compaction at 250K tokens, so the session never has to stop and ask you to compact.
+
+Using Google Antigravity? See [agy-worker-harness](https://github.com/jollyroger1480/agy-worker-harness), the same idea for the `agy` CLI. It bundles the same `swarm`.
+
+[![One-minute demo: the router sending sample jobs to each worker (click to play)](assets/harness-demo-poster.jpg)](assets/harness-demo.mp4)
+
+One-minute demo ([file in this repo](assets/harness-demo.mp4)). Every terminal pane in it is the real hook run on sample calls. Music: "Arturia Acid" by Doctor_Dreamchip, CC0, from Freesound.
+
+**Support and links.** Free to use. If it saved you time, a tip is welcome but never expected.
+
+- Tip (Cash App): [$jollyroger1480](https://cash.app/$jollyroger1480)
+- Bitcoin: `bc1qydycnf5pjhez5d0mrgmmumyv2g5nc63mwet89j`
+- eBay store: [Buccaneer Salvage](https://www.ebay.com/str/buccaneersalvage)
+- YouTube: [@BuccaneerSalvage](https://www.youtube.com/@BuccaneerSalvage)
+- X: [@jollyroger1480](https://x.com/jollyroger1480)
+
+## The routing idea
+
+Every `Agent` (or `Task`) call goes through one PreToolUse hook, `hooks/model-router/guard_agent_model.py`. It reads the job description and the top of the prompt, works out what kind of job it is, and sets `subagent_type` to the matching worker. It also strips any `model` argument, because the model is pinned in each worker's agent file.
+
+| Role | Worker (`agents/*.md`) | Default model | Effort | Tools | Gets |
+|---|---|---|---|---|---|
+| Lead | the main session | your session model | your session level | all | planning, judgment, final checks |
+| Execution | `opus-worker` | `claude-opus-5-5` | `medium` | all | code changes, file edits, running a task |
+| Architecture | `architect` | `claude-opus-5-5` | `xhigh` | all | design decisions, plan reviews |
+| Review | `code-reviewer`, `security-reviewer` | `claude-opus-5-5` | `high` | read-only | review a diff, a patch or a worker's code |
+| Read | `routine-worker` | `claude-sonnet-5-5` | `low` | read-only | read a document or log and report back |
+| Lookup | `quick-worker` | `claude-haiku-5-5` | `low` | read-only | status, grep, where-is questions |
+| Free workers | `swarm` (outside Claude) | whatever you configure | - | per worker | bounded leaf jobs: tests, drafts, summaries, second-opinion reviews |
+| Cheap lane | `lowtier` skill + `bin/grok-leaf` | Grok CLI, or any CLI you plug in | low | none | short self-contained chores, image prompts |
+
+Each worker file pins a reasoning effort (`effort:` in its frontmatter, one of `low`, `medium`, `high`, `xhigh`, `max`), so lookups and reads do not think as hard as design work. Without it a worker on a different model than the session does not take the session level and runs at that model's default. Change the line to taste; a single call can still pass its own `effort`, and the `CLAUDE_CODE_EFFORT_LEVEL` environment variable overrides all of it.
+
+The reviewers and the two cheap workers have a `tools:` line with no Edit or Write, so they cannot change files. The reviewers are told to confirm each finding against the file and drop what they cannot confirm.
+
+Rules the guard applies:
+
+- A plain `general-purpose` spawn goes to the read worker unless the prompt contains `OPUS-REASON:` followed by a reason. Expensive workers have to be asked for on purpose.
+- Review is checked before execution, so "review this patch" goes to `code-reviewer`, and "security review of ..." goes to `security-reviewer`. A job that opens with an edit verb ("Fix the code-review findings in parser.py", "Apply the security review fixes") is execution and goes to `opus-worker`.
+- Hard-thinking words in the job (solve, debug, investigate, audit and similar) are never sent to the read or lookup worker.
+- **Opus cap for shared-pool leaders.** If a spawn asks for a Fable or Mythos model, the pick is dropped (or set to `opus` for built-in types like `Plan`), because those models share one usage pool with a Fable or Mythos lead. `OPUS-REASON:` in the prompt keeps the pick. The markers and the cap live in `subagent_model_cap` in `routing.json`.
+- `subagent_type: lowtier` is denied with a message that points Claude to the `lowtier` skill, because that work should not start a Claude sub-agent at all.
+- Built-in types `Explore`, `Plan`, `fork`, `claude-code-guide`, `statusline-setup` and `web-fetch` pass through untouched, apart from the Opus cap.
+- Bad hook input never blocks a call: the hook exits quietly and Claude Code carries on.
+
+The roles, model ids, cap and thresholds live in `hooks/model-router/routing.json`. Set `MODEL_ROUTER_CONFIG` to use a different file. The file is read once per hook run.
+
+## How the context budget works
+
+`hooks/model-router/context_budget.py` runs on every prompt (UserPromptSubmit). It reads the token usage of the last reply from the end of the session transcript, scanning backwards in 128 KB chunks and stopping at the first usage block (it gives up after 2 MB, so it stays fast on huge transcripts). It speaks at two points set in `routing.json`:
+
+- `context_delegate_tokens` (150K): hand long reads, searches and logs to the read and lookup workers or `swarm`, and keep only their conclusions.
+- `context_warn_tokens` (200K): auto-compaction is close; finish the current step and keep open work in the task list so the summary carries it.
+
+Both notes are private guidance to Claude. They tell it not to talk about context size or compaction, and never to ask you to run `/compact`. Compaction itself is Claude Code's job: it compacts by itself at `context_limit_tokens` (250K) when these two settings are on, and `install.sh` adds them if you have not set them:
+
+```json
+{
+  "autoCompactEnabled": true,
+  "env": { "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "250000" }
+}
+```
+
+Each note is said once per session (again after a compaction brings the count back down). The hook never compacts, deletes or edits anything itself. It keeps a small state file per session in `${MODEL_ROUTER_STATE_DIR:-${XDG_CACHE_HOME:-~/.cache}/model-router}`.
+
+## Free workers: swarm
+
+`swarm/swarm.py` (installed as `swarm`) sends a job to free workers outside Claude, by kind of job. Each kind (`code`, `review`, `research`, `read`, `ideas`) has a lane: an ordered list of workers. The first available worker gets the job; if it fails, times out, prints an error reply or hits a quota, the next one is tried.
+
+```bash
+swarm --probe                                   # which workers are available (add --live to send each a test prompt)
+swarm -k code -C ~/repo --edit "Add unit tests for parser.py"
+swarm -k review --fanout 3 -C ~/repo "Review git diff HEAD for bugs"   # same job to 3 workers
+swarm -w openai-compat "Draft ten edge-case inputs for an email parser"
+swarm --batch jobs.jsonl                        # one {"kind","prompt","dir","edit"} per line, run in parallel
+swarm --dry-run -k code "..."                   # show the plan, run nothing
+```
+
+- **Fallback and cooldowns.** A worker that hits a quota sits out for an hour, or until the reset time it reports ("resets in 38m"). A worker that fails sits out for five minutes.
+- **Only free workers.** A worker whose `cost` is not `free` runs only if it is marked `allowed`. Disabled workers, workers whose program is not installed, and workers missing a variable in `needs_env` are skipped.
+- **Clean timeouts.** Each worker runs in its own process group, so a timeout kills the whole tree, not just a wrapper script.
+- **OAuth workers stay interactive.** A worker marked `oauth` refuses to run under systemd or cron.
+- **Output.** One JSON line per job on stdout; full outputs in `~/.cache/swarm/runs/` (pruned after 3 days). When every worker in the lane is down, it says so and the lead does the job itself.
+
+The workers are examples you edit. Turn one off with `"enabled": false`, and reorder a lane to change who goes first. The config is `~/.config/swarm/swarm.json` (installed from `swarm/swarm.json` only if you have none; set `SWARM_CONFIG` to use another file). It ships with three:
+
+- `openai-compat`: any free OpenAI-compatible chat endpoint (a local llama.cpp, vLLM or LM Studio server, or a provider's free tier), through the small `swarm-openai-chat` helper. Set `SWARM_OPENAI_BASE_URL`, `SWARM_OPENAI_MODEL` and, if needed, `SWARM_OPENAI_API_KEY`. Text only, no tools.
+- `agent-cli`: a template for a coding agent CLI that can read and edit a repo. It is disabled until you point it at one you have.
+- `agy`: the Google Antigravity CLI in plan or accept-edits mode. It uses your Antigravity quota; set `allowed` to `false` to keep swarm off it.
+
+Treat free-worker output as a draft: read the diff, run the tests, and have `code-reviewer` check it before you call it done. Never send keys, private data or unpublished files to a free worker.
+
+## The other guard
+
+`hooks/guards/no-self-matching-wait-loops.py` blocks a Bash command that waits on `pgrep -f` or `pkill -f` with a pattern that also matches the waiting shell itself. Such a loop never ends, because it keeps finding its own command line. The hook suggests waiting on a PID or using the bracket trick (`[m]yjob.py`).
+
+## Requirements
+
+- Claude Code with hooks and custom agents (`~/.claude/agents/`).
+- Python 3.9 or newer, standard library only.
+- Bash, coreutils (`timeout`, `tac`), `flock` from util-linux. On macOS install coreutils and util-linux from Homebrew.
+- Optional: the [Grok CLI](https://x.ai/cli) for the cheap lane, and any free workers you want `swarm` to use.
+
+## Install
+
+```bash
+git clone https://github.com/jollyroger1480/claude-code-worker-harness.git
+cd claude-code-worker-harness
+./install.sh --dry-run    # shows every file it would place and every setting it would add
+./install.sh
+```
+
+What it does:
+
+- Copies agents to `${CLAUDE_CONFIG_DIR:-~/.claude}/agents/`, hooks to `.../hooks/claude-harness/`, skills to `.../skills/`, and `grok-leaf`, `swarm` and `swarm-openai-chat` to `${HARNESS_BIN_DIR:-~/.local/bin}`.
+- Puts the example swarm config at `${XDG_CONFIG_HOME:-~/.config}/swarm/swarm.json` only if you have none. Your own swarm config is never overwritten or removed.
+- An existing file with different content is moved to `<file>.bak.<timestamp>` first. Identical files are skipped, so running it again is safe.
+- Adds the three hook entries from `settings.example.json` to your `settings.json` (after a backup) only if they are not there yet, plus `autoCompactEnabled` and `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW` only if you have not set them. A value you already have is never changed. Permissions are never changed; the ones in `settings.example.json` are examples to copy by hand if you want them.
+- `--no-settings` skips `settings.json` so you can merge it yourself. `--no-grok-lane` skips `grok-leaf`. `--no-swarm` skips `swarm`.
+- `./install.sh --uninstall` removes what it installed, puts the backups back and takes its hook entries out of `settings.json`. The auto-compact settings and your swarm config stay.
+
+Then edit the `model:` line in each `agents/*.md` to model ids your account offers (the defaults above may not exist on your plan), edit the workers in your swarm config and run `swarm --probe`, and start a new Claude Code session so the hooks load.
+
+## Add a worker
+
+1. Make `agents/<name>.md` with `name`, a one-line `description` that says when to use it, `model`, `effort`, and a `tools` line if it should be read-only.
+2. Add a role to `workflow` in `routing.json` with `subagent_types: ["<name>"]` and the same model.
+3. If the guard should pick it by itself, add its keywords in `keyword_tier()` in `router_lib.py` and map the tier in `worker_name()`.
+4. Add a test case to `tests/test_router.py` and run `tests/run_all.sh`.
+
+To add a free worker instead, add it under `workers` in your swarm config (`bin`, `cost`, `argv_read`, and `argv_edit` if it may edit files) and list it in the lanes that should use it.
+
+## Cheap lane: Grok CLI for odd chores and image generation (optional)
+
+Grok is optional. The `lowtier` skill can send odd chores to it through the `grok` CLI, and everything else in the harness works without it. Claude stays the lead: it decides what to send and checks every answer before using it. The `lowtier` skill tells Claude when a job is small enough (self-contained, easy to check, nothing private, no harm if wrong) and when to just do it inline.
+
+`bin/grok-leaf` makes each call safe and boring:
+
+- runs `grok --prompt-file ... --reasoning-effort low --max-turns 4 --disable-web-search` with stdin closed and a timeout (default 300 s); without closed stdin and low effort, headless calls can hang;
+- runs Grok in an empty scratch folder, so its tools cannot touch your project unless you pass `--cwd`;
+- never passes `--always-approve`, and refuses it if asked;
+- refuses prompts that look like they contain a key or token;
+- caps how many calls run at once (default 2);
+- exits 3 with a clear message when grok is not installed, so Claude falls back to doing the job itself.
+
+```bash
+grok-leaf "Rewrite in plain English, under 60 words: <text>"
+grok-leaf --dry-run "test"      # prints the exact command, spends nothing
+```
+
+Never send the cheap lane secrets, customer data, private files, or anything that changes a live system.
+
+For images and video it pairs well with [grok-imagine-cli](https://github.com/jollyroger1480/grok-imagine-cli), which makes Grok Imagine stills, edits and clips from the terminal using the same Grok CLI login. Generations cost money or plan credits, so the skill tells Claude to ask before a batch.
+
+### Use any cheap agent instead
+
+The one place to change is the `CHEAP_LEAF_CMD` environment variable. Set it to any command that reads a prompt on stdin and prints an answer, and `grok-leaf` runs that instead of grok. The secret check, scratch folder, timeout and slot cap still apply.
+
+```bash
+export CHEAP_LEAF_CMD='llm -m some-cheap-model'     # Simon Willison's llm CLI
+export CHEAP_LEAF_CMD='ollama run small-model'      # a local model
+grok-leaf "Suggest five names for a log-rotation script"
+```
+
+To point at a grok binary that is not on `PATH`, set `GROK_BIN`.
+
+## Tests
+
+```bash
+tests/run_all.sh
+```
+
+It byte-compiles the Python, runs the router and guard tests (sample hook JSON in, decisions out), runs the swarm tests with fake workers and a throwaway local HTTP server (no real model is called), syntax-checks the shell scripts (and runs shellcheck if you have it), runs `install.sh` for real and with `--dry-run` and `--uninstall` against a throwaway HOME, and checks that `grok-leaf` fails cleanly with no grok installed. Nothing touches your real config.
+
+## Known issues and honest limits
+
+- **Model ids are examples.** The defaults are the ids this was built with. Check them against your account before use; a wrong id makes the sub-agent call fail.
+- **Rerouted calls are auto-approved.** When the guard rewrites a call it answers `allow`, which skips the permission prompt for that Agent call. If you want to approve each spawn yourself, change the final `emit("allow", ...)` in `guard_agent_model.py` to `"ask"`.
+- **The classifier is keyword based.** It reads the description and the start of the prompt. Odd phrasing can land a job on the wrong worker; `OPUS-REASON:` and an explicit `subagent_type` override it.
+- **The token count is an estimate.** It comes from the last usage block in the transcript, so the first prompt of a session and very large tool outputs can make it lag one turn.
+- **Free workers are only as good as their checks.** A free model's answer is a draft. The lead is told to check it; a hurried session may still skip that, so keep `code-reviewer` in the loop for code.
+- **Proxies that compress your messages.** If Claude Code talks through a compression proxy (set via `ANTHROPIC_BASE_URL`), check whether it compresses user messages. With user-message compression on, older turns of your own text reach the model with words dropped, which looks like Claude misreading you. For Headroom, set `HEADROOM_COMPRESS_USER_MESSAGES=0` on the proxy and restart it. This harness does not need a proxy.
+- **Too many skills hide descriptions.** Claude Code caps the size of the skill listing. With a few hundred skills installed, some show with blank descriptions and are picked less often. Keep the skill folder lean.
+- **The cheap lane is only as good as its checks.** `grok-leaf`'s secret check is a tripwire, not a guarantee, and a cheap model's answer is a draft. The `lowtier` skill tells Claude to verify; a hurried session may still skip it.
+- **Linux first.** Built and tested on Linux. macOS should work with GNU coreutils and flock installed; Windows is untested.
+
+## Also uses or credits
+
+- The worker-routing idea comes from two public posts on X: [one](https://x.com/LanzhiAI/status/2122212822138650873) and [two](https://x.com/everyday_1123/status/2122192621099741497).
+- Most method skills here are modified copies of [Claude-Skill-Potions](https://github.com/ElliotJLT/Claude-Skill-Potions) (MIT). `debug-to-fix` also borrows from [superpowers](https://github.com/obra/superpowers) (MIT). See `THIRD_PARTY_NOTICES.md`.
+- [grok-imagine-cli](https://github.com/jollyroger1480/grok-imagine-cli) for image and video work.
+- [agy-worker-harness](https://github.com/jollyroger1480/agy-worker-harness): the same lead-and-workers setup for Google Antigravity.
+
+## Support and links
+
+Tips and links are at the [top of this page](#claude-code-worker-harness). Thank you.
+
+Not affiliated with Anthropic, Google or xAI. Claude and Claude Code are Anthropic's; Antigravity is Google's; Grok is xAI's.
+
+License: MIT.
+
+## Changes
+
+See [CHANGELOG.md](CHANGELOG.md). Latest: real reviewers, Opus cap for shared-pool leaders, the `swarm` free-worker dispatcher, and auto-compaction at 250K (2026-12-21).

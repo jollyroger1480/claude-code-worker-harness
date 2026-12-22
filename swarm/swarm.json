@@ -1,0 +1,40 @@
+{
+  "_comment": "Example workers. Edit them to match the tools you have, then run `swarm --probe`. Turn a worker off with \"enabled\": false; reorder a lane to change who goes first. A worker runs only if its bin is on PATH, every variable in needs_env is set, it is not disabled, and its cost is \"free\" or it is marked allowed. {prompt} and {dir} are filled in per job.",
+  "max_parallel": 4,
+  "quota_cooldown_s": 3600,
+  "fail_cooldown_s": 300,
+  "workers": {
+    "openai-compat": {
+      "label": "Any free OpenAI-compatible endpoint (text only, no tools)",
+      "bin": "swarm-openai-chat",
+      "cost": "free",
+      "needs_env": ["SWARM_OPENAI_BASE_URL", "SWARM_OPENAI_MODEL"],
+      "argv_read": ["swarm-openai-chat", "{prompt}"],
+      "note": "A local llama.cpp / vLLM / LM Studio server, or a provider's free tier. Put a key in SWARM_OPENAI_API_KEY if the endpoint needs one."
+    },
+    "agent-cli": {
+      "label": "A coding agent CLI that can read and edit a repo",
+      "bin": "my-agent",
+      "cost": "free",
+      "argv_read": ["my-agent", "--cwd", "{dir}", "--read-only", "{prompt}"],
+      "argv_edit": ["my-agent", "--cwd", "{dir}", "{prompt}"],
+      "disabled": "example: point bin and argv at an agent CLI you have (one that takes a prompt and a working folder), then delete this line"
+    },
+    "agy": {
+      "label": "Google Antigravity agy CLI",
+      "bin": "agy",
+      "cost": "plan",
+      "allowed": true,
+      "argv_read": ["agy", "-p", "{prompt}", "--mode", "plan", "--add-dir", "{dir}"],
+      "argv_edit": ["agy", "-p", "{prompt}", "--mode", "accept-edits", "--add-dir", "{dir}"],
+      "note": "Uses your Antigravity plan quota. Set allowed to false to keep swarm off it."
+    }
+  },
+  "lanes": {
+    "code": ["agent-cli", "agy"],
+    "review": ["agy", "agent-cli", "openai-compat"],
+    "research": ["agy", "openai-compat"],
+    "read": ["openai-compat", "agent-cli"],
+    "ideas": ["openai-compat", "agy"]
+  }
+}

@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""swarm-openai-chat: send one prompt to an OpenAI-compatible chat endpoint, print the reply.
+
+  swarm-openai-chat "prompt"        or        echo "prompt" | swarm-openai-chat
+
+Environment:
+  SWARM_OPENAI_BASE_URL   e.g. http://127.0.0.1:8080/v1 (required)
+  SWARM_OPENAI_MODEL      model name the endpoint expects (required)
+  SWARM_OPENAI_API_KEY    bearer key, if the endpoint needs one (optional)
+  SWARM_OPENAI_TIMEOUT    seconds, default 600
+
+Exit 0 with the reply on stdout; non-zero with the error on stderr (swarm reads a 429
+or "quota" there and benches the worker).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+
+def main(argv: list[str]) -> int:
+    base = os.environ.get("SWARM_OPENAI_BASE_URL", "").rstrip("/")
+    model = os.environ.get("SWARM_OPENAI_MODEL", "")
+    if not base or not model:
+        print("swarm-openai-chat: set SWARM_OPENAI_BASE_URL and SWARM_OPENAI_MODEL", file=sys.stderr)
+        return 2
+    prompt = " ".join(argv) if argv else sys.stdin.read()
+    if not prompt.strip():
+        print("swarm-openai-chat: no prompt", file=sys.stderr)
+        return 2
+    body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}]}).encode()
+    req = urllib.request.Request(base + "/chat/completions", data=body, method="POST",
+                                 headers={"Content-Type": "application/json"})
+    key = os.environ.get("SWARM_OPENAI_API_KEY")
+    if key:
+        req.add_header("Authorization", "Bearer " + key)
+    try:
+        with urllib.request.urlopen(req, timeout=int(os.environ.get("SWARM_OPENAI_TIMEOUT") or 600)) as resp:
+            data = json.load(resp)
+    except urllib.error.HTTPError as exc:
+        print(f"swarm-openai-chat: HTTP {exc.code}: {exc.read()[:500].decode('utf-8', 'replace')}", file=sys.stderr)
+        return 1
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        print(f"swarm-openai-chat: {exc}", file=sys.stderr)
+        return 1
+    try:
+        text = data["choices"][0]["message"]["content"] or ""
+    except (KeyError, IndexError, TypeError):
+        print(f"swarm-openai-chat: unexpected reply: {json.dumps(data)[:500]}", file=sys.stderr)
+        return 1
+    print(text.strip())
+    return 0 if text.strip() else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
