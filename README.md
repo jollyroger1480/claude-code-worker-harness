@@ -86,7 +86,7 @@ swarm --dry-run -k code "..."                   # show the plan, run nothing
 - **Only free workers.** A worker whose `cost` is not `free` runs only if it is marked `allowed`. Disabled workers, workers whose program is not installed, and workers missing a variable in `needs_env` are skipped.
 - **Clean timeouts.** Each worker runs in its own process group, so a timeout kills the whole tree, not just a wrapper script.
 - **OAuth workers stay interactive.** A worker marked `oauth` refuses to run under systemd or cron.
-- **Output.** One JSON line per job on stdout; full outputs in `~/.cache/swarm/runs/` (pruned after 3 days). When every worker in the lane is down, it says so and the lead does the job itself.
+- **Output.** One JSON line per job on stdout; full outputs in `~/.cache/swarm/runs/` (pruned after 3 days). `~/.cache/swarm/jobs.jsonl` gets one row when a worker starts and one when it ends: worker, model, status, time, and the first line of the prompt with keys removed, never the whole prompt. When every worker in the lane is down, it says so and the lead does the job itself.
 
 The workers are examples you edit. Turn one off with `"enabled": false`, and reorder a lane to change who goes first. The config is `~/.config/swarm/swarm.json` (installed from `swarm/swarm.json` only if you have none; set `SWARM_CONFIG` to use another file). It ships with three:
 
@@ -116,9 +116,14 @@ How a remote job runs:
   - any file over 50 MB.
 
   The result row warns when a secret file was left out. Nothing is rsynced with `--delete`. A read job without `-C` ships nothing.
-- **Bring back.** An edit job snapshots the copy in a side git dir. When the worker is done, its change comes back as a `git diff --binary` patch. The patch is applied here only if `git apply --check` passes. Otherwise the result row names the saved patch file. Secret files never come back. The remote copy is deleted after the job.
+- **Bring back.** An edit job snapshots the copy in a side git dir. When the worker is done, its change comes back as a `git diff --binary` patch.
+  - The patch holds changed files plus new files that look like source. Git-ignored files, build dirs (a new dir with a `CMakeCache.txt` or `CACHEDIR.TAG` in it), nested repos, new binaries, files over 1 MB and secret files stay out. The result row lists them in `patch_skipped`. The `patch` block in the config changes these rules.
+  - The patch is applied here only if `git apply --check` passes. Otherwise the status is `patch-failed`, swarm exits 1, and the row names the saved patch file. The job is not handed to another worker, because the work is already done.
+  - The remote copy is deleted after the job, unless the change could not be read back. Then the row says where it is.
+- **PATH.** `remote_path` in the config lists the dirs put in front of the job's `PATH` when they exist on the host, so tools such as `cargo` are found. Globs work (`~/.nvm/versions/node/*/bin`).
+- **Resume after a refused command.** `agy -p` ends its run at the first command its allowlist refuses. A worker with `resume_args` continues the same conversation in the same job dir, at most `max_resumes` times and within the job's timeout. If it is still refused, the edits come back as a saved patch that is not applied, with status `partial`.
 - **One level only.** `SWARM_DEPTH`, `SWARM_LEAF` and the worker's own `env` go on the remote command line. A `swarm` started there refuses to run (exit 3). The prompt starts with the worker's `prompt_prefix`. A remote worker without a prefix gets a default line that says it is a leaf worker. The Claude template also passes `--disallowedTools "Agent Task"`.
-- **Prompts are sent as is.** Keep keys and private data out of them.
+- **Keys are taken out of prompts.** API keys, tokens, private keys and `password=...` style values are replaced with `[REDACTED]` before any worker, local or remote, sees the prompt. This is a safety net that matches known patterns: still keep keys and private data out of prompts.
 
 ### Set up a leaf machine: `swarm --setup-host HOST`
 
@@ -134,6 +139,7 @@ This makes HOST a leaf worker. Running it twice is safe. `--dry-run` prints each
 5. **config**: `leaf_config.py` runs on the host and merges the configs. Every other key and hook is kept.
    - The guard goes into `~/.claude/settings.json` (PreToolUse `Bash|Agent|Task`) and `~/.gemini/config/hooks.json` (group `swarm-leaf-guard`, on `run_command` and `invoke_subagent`).
    - agy's skills entry goes into `~/.gemini/config/skills.json`.
+   - The command lists in `setup_host.agy_edit_permissions` go into `~/.local/share/swarm-leaf/agy-edit.json`. Only agy edit jobs use that file (`agy --settings`); your own agy settings stay as they are.
    - A tool is wired only if its check command runs on that host. That covers `rtk hook claude`, `rtk hook antigravity`, and the tokensave MCP server in `~/.claude.json` and `~/.gemini/config/mcp_config.json`.
    - An empty file counts as `{}`. A symlinked config is updated at its target. A file that is not valid JSON is left alone, and the run fails.
 
@@ -208,7 +214,7 @@ cd claude-code-worker-harness
 
 What it does:
 
-- Copies agents to `${CLAUDE_CONFIG_DIR:-~/.claude}/agents/`, hooks to `.../hooks/claude-harness/`, skills to `.../skills/`, and `grok-leaf`, `swarm` and `swarm-openai-chat` to `${HARNESS_BIN_DIR:-~/.local/bin}`. The swarm helpers `leaf_guard.py`, `leaf_config.py` and `wsl_ssh_proxy.py` go to `${XDG_DATA_HOME:-~/.local/share}/swarm/`.
+- Copies agents to `${CLAUDE_CONFIG_DIR:-~/.claude}/agents/`, hooks to `.../hooks/claude-harness/`, skills to `.../skills/`, and `grok-leaf`, `swarm` and `swarm-openai-chat` to `${HARNESS_BIN_DIR:-~/.local/bin}`. The swarm helpers `leaf_guard.py`, `leaf_config.py`, `patch_collect.py` and `wsl_ssh_proxy.py` go to `${XDG_DATA_HOME:-~/.local/share}/swarm/`.
 - Puts the example swarm config at `${XDG_CONFIG_HOME:-~/.config}/swarm/swarm.json` only if you have none. Your own swarm config is never overwritten or removed.
 - An existing file with different content is moved to `<file>.bak.<timestamp>` first. Identical files are skipped, so running it again is safe.
 - Adds the three hook entries from `settings.example.json` to your `settings.json` (after a backup) only if they are not there yet, plus `autoCompactEnabled` and `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW` only if you have not set them. A value you already have is never changed. Permissions are never changed; the ones in `settings.example.json` are examples to copy by hand if you want them.

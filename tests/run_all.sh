@@ -62,7 +62,7 @@ n_hooks() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); prin
 [ -x "$h/bin/swarm" ] && [ -x "$h/bin/swarm-openai-chat" ] && ok "swarm installed" || bad "swarm missing"
 [ -f "$h/.config/swarm/swarm.json" ] && ok "example swarm config installed" || bad "swarm config missing"
 cmp -s swarm/leaf_guard.py "$h/.local/share/swarm/leaf_guard.py" && [ -f "$h/.local/share/swarm/leaf_config.py" ] \
-  && [ -f "$h/.local/share/swarm/wsl_ssh_proxy.py" ] && ok "setup-host leaf files installed" || bad "leaf files missing"
+  && [ -f "$h/.local/share/swarm/patch_collect.py" ] && [ -f "$h/.local/share/swarm/wsl_ssh_proxy.py" ] && ok "setup-host leaf files installed" || bad "leaf files missing"
 HOME="$h" SWARM_CACHE="$tmp/swarm-cache" "$h/bin/swarm" --setup-host worker1 --dry-run 2>/dev/null | grep -q '"step": "leaf-files"' \
   && ok "installed swarm finds its leaf files" || bad "installed swarm --setup-host --dry-run failed"
 python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["autoCompactEnabled"] is False and d["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"]=="250000"' "$h/.claude/settings.json" \

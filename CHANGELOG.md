@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-12-23: cleaner patches from remote jobs, resume, key redaction, job journal
+
+- **Remote patches hold source only.** The change from a remote edit job no longer brings back build output or tool state. Ignored files, build dirs, nested repos, new binaries and files over 1 MB are left out and listed in `patch_skipped`. The new `patch` block in the swarm config sets the rules. File bytes, including CRLF line endings, survive the trip.
+- **A patch that does not apply is now a failure.** The status is `patch-failed` and swarm exits 1; before, the job still said `ok`. The patch is saved. If the change could not be read back at all, the copy on the host is kept.
+- **Resume after a refused command.** A worker with `resume_args` (the `agy@worker1` template has it) continues the same conversation when agy stops at a command its allowlist refuses, up to `max_resumes` times. Work that is still unfinished comes back as an unapplied patch with status `partial`.
+- **Command lists for agy edit jobs.** `swarm --setup-host` writes `setup_host.agy_edit_permissions` to its own settings file on the host. Only edit jobs use it.
+- **Keys are removed from prompts.** API keys, tokens, private keys and `password=...` values become `[REDACTED]` before a worker sees them.
+- **Job journal.** `~/.cache/swarm/jobs.jsonl` gets a start row and an end row per worker run, without the prompt text.
+- **`remote_path`.** One list of dirs put in front of `PATH` for remote jobs.
+- **Tests.** The swarm tests cover all of the above with fake `ssh`, `rsync` and agy.
+
+Existing installs: run `install.sh` again. Your own `~/.config/swarm/swarm.json` is not changed; copy the new keys (`max_resumes`, `remote_path`, `patch`, `agy_edit_permissions`, and the `agy@worker1` lines) from `swarm/swarm.json` if you want them.
+
 ## 2026-12-21: remote workers, setup-host, proxy forward, WSL helper
 
 - **Remote workers.** A worker with `"host"` (an ssh alias) runs over ssh. swarm uses `BatchMode=yes` and `ConnectTimeout=8`, runs the worker in `~/swarm-jobs/<job>` under a remote timeout with `nice` and `ionice`, and checks the bin once per run. An unreachable host or a missing bin falls through to the next worker.

@@ -33,11 +33,21 @@ Remote workers: a worker with "host" (an ssh alias) runs its argv over ssh (Batc
 ConnectTimeout) at low priority (nice 10, ionice idle) under a remote timeout. Its bin is
 checked on the host once per run; an unreachable host is skipped and the lane falls through.
 A job with a dir (-C) or any edit job ships the dir to ~/swarm-jobs/<job>/ on the host with
-rsync (no build junk, no secret files); an edit job brings the change back as a git patch,
-applied here only if it applies cleanly. The remote copy is removed after. The leaf marks
+rsync (no build junk, no secret files). An edit job brings the change back as a git patch: changed
+files plus new source files. Build output and tool state are left out per the "patch" block and
+listed in "patch_skipped". It is applied here only if it applies cleanly, else the status is
+"patch-failed" and the patch is saved. The remote copy is removed after, unless the change could
+not be read back. "remote_path" names the dirs put in front of the job's PATH. The leaf marks
 go on the remote command line, and the prompt gets the worker's prompt_prefix (by default a
 line telling the remote agent it is a leaf). Optional: "headroom_env" on a worker plus an
 enabled "headroom" block forwards a local proxy to the job over `ssh -R` (see README).
+
+agy ends its run at the first refused command. With "resume_args" on the worker, swarm continues the
+same conversation in the same job dir, at most "max_resumes" times. Still refused = the edits come
+back as an unapplied patch, status "partial".
+
+Keys, tokens and passwords found in a prompt are replaced with [REDACTED] before a worker sees it.
+Job journal: ~/.cache/swarm/jobs.jsonl, one row at each worker start and one at its end (no prompts).
 """
 
 from __future__ import annotations
@@ -75,6 +85,21 @@ DEAD_RE = re.compile(
     r"client is no longer supported|^\s*(?:error:?\s*)?(?:invalid api key|(?:401\s+)?unauthori[sz]ed\b))",
     re.I,
 )
+# Keys that must never leave this PC inside a prompt. Values are replaced, names kept.
+SECRET_RES = (
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}"
+               r"|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}"
+               r"|glpat-[A-Za-z0-9_-]{20,})"),
+    re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/-]{20,}=*"),
+)
+# NAME=value, NAME: value and "NAME": "value" anywhere in a line, for secret-ish names (any case).
+# Only values that look like secrets are replaced (see _kv_sub), so MAX_TOKENS = 4000 stays.
+SECRET_KV_RE = re.compile(
+    r"(?i)(?P<head>(?P<q>[\"']?)\b[A-Za-z0-9_.-]*"
+    r"(?:api[_-]?key|key|token|secret|passw(?:or)?d|passphrase|pwd|credentials?|session|cookie|private|auth(?!ors?\b))"
+    r"[A-Za-z0-9_.-]*(?P=q)\s*[=:]\s*)"
+    r"(?:\"(?P<dq>[^\"\n]*)\"|'(?P<sq>[^'\n]*)'|(?P<bare>[^\s,;&\"'}\]]+))")
 SSH = os.environ.get("SWARM_SSH", "ssh")
 RSYNC = os.environ.get("SWARM_RSYNC", "rsync")
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
@@ -82,10 +107,20 @@ SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
 SHIP_EXCLUDES = ["node_modules/", "target/", "build/", ".venv/", "venv/", "__pycache__/", ".pytest_cache/"]
 # Secret files: never shipped, never brought back. id_rsa* etc., not id_* (that would drop id_utils.py).
 SECRET_FILES = [".env", ".env.*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "credentials*.json",
-                "*credentials*", ".netrc", ".git-credentials", "auth.json", "*token*.json",
+                "*credentials*", ".netrc", ".git-credentials", ".gitconfig", ".docker/config.json",
+                ".kube/config", ".ssh/config", "auth.json", "*token*.json",
                 "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*"]
 LEAF_PROMPT = ("You are a leaf worker on a remote machine. Do the task yourself: do not start "
                "sub-agents, a swarm or any other worker. If you are stuck, say so in your answer.\n\n")
+# Dirs put in front of a remote job's PATH when they exist there; swarm.json "remote_path" replaces it.
+REMOTE_PATH = ["~/.local/bin", "~/bin"]
+# What a new file must not be to come back in a patch; swarm.json "patch" overrides per key.
+PATCH_RULES = {"exclude": [".tokensave/"], "markers": ["CMakeCache.txt", "CACHEDIR.TAG"], "max_new_file_kb": 1024}
+PATCH_MARK = b"SWARM_PATCH "
+# Runs on the host over ssh stdin. Installed beside this file or, like the leaf files, in the data dir.
+COLLECTOR = next((p for p in (HERE / "patch_collect.py",
+                              Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "swarm"
+                              / "patch_collect.py") if p.exists()), HERE / "patch_collect.py")
 _REMOTE: dict = {}
 _REMOTE_LOCK = threading.Lock()
 # Optional proxy forward (off unless swarm.json has "headroom": {"enabled": true}). A remote worker
@@ -102,6 +137,15 @@ HEADROOM_DEFAULTS = {
 }
 FWD_FAIL_RE = re.compile(r"remote port forwarding failed|forwarding failed for listen port|SWARM_FWD_BAD", re.I)
 FWD_BAD_RC = 97
+# agy print mode ends the whole run at the first command its allowlist refuses (exit 0, this on stderr).
+REFUSED_RE = re.compile(r"no output produced\b.*\bpermission\b", re.I)
+REFUSED_RC = 98  # our own rc: still refused after the last resume
+RESUME_MIN_S = 30  # no resume with less than this left of the job timeout
+RESUME_PROMPT = (
+    "Your last shell command was refused by the command allowlist of this job. Do not retry it, rephrase it or "
+    "reach the same result another way; go on without it. Use only simple allowlisted commands, one per call. "
+    "Continue the task from where you stopped, keep the edits you already made, and finish with the final reply "
+    "the task asks for.")
 
 KIND_RES = (
     ("review", re.compile(r"\b(review|audit|find bugs|critique|second opinion)\b", re.I)),
@@ -191,7 +235,9 @@ def cooling(name: str) -> float:
 def set_cooldown(name: str, seconds: int) -> None:
     path = cooldown_path(name)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(str(time.time() + seconds))
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    tmp.write_text(str(time.time() + seconds))
+    os.replace(tmp, path)
 
 
 def available(name: str, cfg: dict, probe_remote: bool = True) -> tuple[bool, str]:
@@ -220,6 +266,22 @@ def available(name: str, cfg: dict, probe_remote: bool = True) -> tuple[bool, st
         if not ok:
             return False, why
     return True, "ok"
+
+
+def scrub(prompt: str) -> str:
+    """Replace API keys, tokens, private keys and KEY=value values with [REDACTED]."""
+    for rx in SECRET_RES:
+        prompt = rx.sub(lambda m: (m.group(1) if rx.groups and m.group(1) else "") + "[REDACTED]", prompt)
+    return SECRET_KV_RE.sub(_kv_sub, prompt)
+
+
+def _kv_sub(m: re.Match) -> str:
+    """Redact the value of a secret-ish NAME=value pair when it looks like a secret."""
+    quote = '"' if m.group("dq") is not None else "'" if m.group("sq") is not None else ""
+    val = m.group("dq") if quote == '"' else m.group("sq") if quote else m.group("bare")
+    if len(val) < 8 or re.fullmatch(r"[0-9.,_]+", val) or val.startswith("[REDACTED"):
+        return m.group(0)
+    return m.group("head") + quote + "[REDACTED]" + quote
 
 
 def ssh_argv(host: str, command: str) -> list[str]:
@@ -267,7 +329,8 @@ def build_cmd(w: dict, prompt: str, edit: bool, workdir: str, home: str = "") ->
         raise ValueError(f"worker cannot {mode}")
     env = dict(os.environ)
     env.update(worker_env(w, edit))
-    prefix = w.get("prompt_prefix", LEAF_PROMPT if w.get("host") else "")
+    prefix = (w.get("prompt_prefix", LEAF_PROMPT if w.get("host") else "")
+              + (w.get("prompt_prefix_edit", "") if edit else ""))
     vals = {"prompt": prefix + prompt, "dir": workdir}
 
     def expand(a: str) -> str:
@@ -279,14 +342,26 @@ def build_cmd(w: dict, prompt: str, edit: bool, workdir: str, home: str = "") ->
     return out, env
 
 
+def remote_path(w: dict, home: str) -> str:
+    """Shell word for the job's PATH: the configured dirs that exist on the host, then the host's own PATH.
+    A non-login ssh shell reads neither ~/.profile nor (past its interactive check) ~/.bashrc, so toolchain
+    dirs set there are missing. "~/" is the remote $HOME; * may be used (~/.nvm/versions/node/*/bin)."""
+    dirs = []
+    for d in w.get("remote_path") or REMOTE_PATH:
+        if not re.fullmatch(r"(~/|/)[\w./*@+-]+", d):
+            raise ValueError(f"bad remote_path entry {d!r}")
+        dirs.append(shlex.quote(home) + d[1:] if d.startswith("~/") else d)
+    return ('"$(for d in ' + " ".join(dirs) + '; do if [ -d "$d" ]; then printf %s: "$d"; fi; done)$PATH"')
+
+
 def remote_command(w: dict, argv: list[str], rdir: str, home: str, edit: bool, timeout: int,
                    extra_env: dict | None = None) -> str:
     """Shell line run on the host: cd to the job dir, remote timeout, nice 10 + ionice idle, leaf env."""
-    path = shlex.quote(f"{home}/.local/bin:{home}/bin") + ':"$PATH"'
-    head = ["timeout", "-k", "10", str(int(timeout)), "nice", "-n", "10", "ionice", "-c3", "env"]
+    timeout = max(1, int(timeout))
+    head = ["timeout", "-k", "10", str(timeout), "nice", "-n", "10", "ionice", "-c3", "env"]
     env = {**worker_env(w, edit), **(extra_env or {})}
     head += [f"{k}={v}" for k, v in env.items() if re.fullmatch(r"[A-Za-z_]\w*", k)]
-    return (f"cd {shlex.quote(rdir)} && export PATH={path} && exec "
+    return (f"cd {shlex.quote(rdir)} && export PATH={remote_path(w, home)} && exec "
             + " ".join(shlex.quote(a) for a in head + argv))
 
 
@@ -364,6 +439,55 @@ def launch_remote(host: str, w: dict, argv: list[str], rdir: str, home: str, edi
     return text, code, err, info
 
 
+def parse_agy(text: str, code: int, err: str) -> tuple[str, int, str, str, bool]:
+    """(reply, rc, stderr, conversation id, refused) of an agy run with --output-format json.
+    A refused command ends the run with exit 0, and the reply may then be a half sentence written before
+    the command, so denied_actions decides, not an empty reply. Output that is not agy JSON (killed run,
+    crash) passes through."""
+    refused = bool(REFUSED_RE.search(err))
+    for line in reversed(text.splitlines()):
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict) or "conversation_id" not in obj:
+            continue
+        if obj.get("status") != "SUCCESS":
+            code = code or 1
+            err = f"{err}\nagy status {obj.get('status')}: {obj.get('error') or ''}".strip()
+        return (str(obj.get("response") or "").strip(), code, err, str(obj["conversation_id"]),
+                refused or bool(obj.get("denied_actions")))
+    return text, code, err, "", refused
+
+
+def run_resumed(host: str, w: dict, prompt: str, rdir: str, home: str, timeout: int, jid: str, cwd: str,
+                cfg: dict) -> tuple[str, int, str, dict]:
+    """An edit job on a worker with "resume_args" (agy): after a refused command, continue the same
+    conversation in the same job dir, at most cfg["max_resumes"] times and within the one job timeout.
+    By conversation id, never "most recent", so jobs running side by side cannot swap conversations."""
+    max_resumes = int(cfg.get("max_resumes", 4))
+    deadline = time.monotonic() + timeout
+    argv, _ = build_cmd(w, prompt, True, rdir, home=home)
+    bare = {**w, "prompt_prefix": "", "prompt_prefix_edit": ""}
+    resumes, left = 0, timeout
+    while True:
+        text, code, err, info = launch_remote(host, w, argv, rdir, home, True, left, jid, cwd, cfg)
+        text, code, err, conv, refused = parse_agy(text, code, err)
+        if resumes:
+            info["resumes"] = resumes
+        if not refused or code != 0:
+            return text, code, err, info
+        left = int(deadline - time.monotonic())
+        why = ("no conversation id" if not re.fullmatch(r"[\w-]+", conv) else
+               f"cap {max_resumes}" if resumes >= max_resumes else
+               "job timeout" if left < RESUME_MIN_S else "")
+        if why:
+            return text, REFUSED_RC, f"{err}\ncommand refused by the allowlist, {resumes} resumes, stopped: {why}", info
+        resumes += 1
+        argv, _ = build_cmd(bare, RESUME_PROMPT, True, rdir, home=home)
+        argv += [a.replace("{conversation}", conv) for a in w["resume_args"]]
+
+
 def secret_files(local: str) -> list[str]:
     """Files under local that match SECRET_FILES (excluded from the ship; the caller warns)."""
     found = []
@@ -381,23 +505,68 @@ def rsync_argv(src: str, dest: str, excludes: list[str] | None = None, extra: li
     return [RSYNC, "-a", *(extra or []), "-e", shlex.join([SSH, *SSH_OPTS]), *ex, src, dest]
 
 
+BASE_REF = "refs/swarm/base"
+
+
 def side_git(rdir: str) -> str:
     """git against a side git dir next to the job dir, so a shipped repo's own .git is untouched."""
     return f"git --git-dir={shlex.quote(rdir + '.git')} --work-tree=."
 
 
-def baseline_cmd(rdir: str) -> str:
-    """Remote: snapshot the shipped dir, so the patch holds only the worker's change."""
+def tracked_files(local: str) -> bytes:
+    """NUL-ended paths (relative to local) that the repo here tracks, b"" when local is not in a repo."""
+    cp = subprocess.run(["git", "ls-files", "-s", "-z"], cwd=local, stdin=subprocess.DEVNULL, capture_output=True)
+    if cp.returncode != 0:
+        return b""
+    rows = [row.split(b"\t", 1) for row in cp.stdout.split(b"\0") if row]
+    root = os.fsencode(local)
+    return b"".join(path + b"\0" for meta, path in rows
+                    if not meta.startswith(b"160000") and not os.path.isdir(os.path.join(root, path)))
+
+
+def patch_rules(cfg: dict) -> dict:
+    return {**PATCH_RULES, **(cfg.get("patch") or {})}
+
+
+def baseline_cmd(rdir: str, exclude: list[str]) -> str:
+    """Remote: snapshot the shipped dir, so the patch holds only the worker's change. The base takes no ignored
+    file and no tool state, except files the repo here tracks (tracked_files on stdin). Bytes are stored as
+    they are (info/attributes), so a CRLF file gives a patch that fits the file here. When the shipped
+    .git is not a repo (a worktree's pointer file names a path that exists only here) or is absent, point
+    the host copy's .git at the side git dir, so git works for the worker. A pointer file, not GIT_DIR in
+    the env: that would also hit git run by builds in other dirs (CMake FetchContent/CPM clones)."""
     g = side_git(rdir)
-    excl = shlex.quote("\n".join(SHIP_EXCLUDES + SECRET_FILES) + "\n")
+    excl = shlex.quote("\n".join(SHIP_EXCLUDES + SECRET_FILES + exclude) + "\n")
+    attrs = shlex.quote("* -text !eol !filter !ident !working-tree-encoding\n")
     return (f"cd {shlex.quote(rdir)} && {g} init -q && printf %s {excl} > {shlex.quote(rdir + '.git/info/exclude')}"
-            f" && {g} add -A && {g} -c user.name=swarm -c user.email=swarm@localhost -c commit.gpgsign=false"
-            " commit -q --allow-empty -m base")
+            f" && printf %s {attrs} > {shlex.quote(rdir + '.git/info/attributes')}"
+            f" && {g} add -A && {g} update-index --add --remove -z --stdin"
+            f" && {g} ls-files -o -i --exclude-standard --directory -z > {shlex.quote(rdir + '.git/swarm-ignored')}"
+            f" && {g} -c user.name=swarm -c user.email=swarm@localhost -c commit.gpgsign=false"
+            " commit -q --allow-empty -m 'swarm base: the shipped files (history not shipped)'"
+            f" && {g} update-ref {BASE_REF} HEAD"
+            f" && {{ [ -d .git ] || {{ rm -f .git && printf 'gitdir: %s\\n' {shlex.quote(rdir + '.git')} > .git; }}; }}")
 
 
-def diff_cmd(rdir: str) -> str:
-    g = side_git(rdir)
-    return f"cd {shlex.quote(rdir)} && {g} add -A && {g} diff --cached --binary"
+def fetch_patch(host: str, rdir: str, rules: dict) -> tuple[bytes | None, list[str], str]:
+    """(patch, skipped new files, error) of the worker's change against the recorded base (not HEAD, which the
+    worker can move). patch None = could not be read. Bytes end to end: text mode would turn CR into LF."""
+    opts = {"dir": rdir, "git_dir": rdir + ".git", "base": BASE_REF, "markers": rules["markers"],
+            "exclude": SHIP_EXCLUDES + SECRET_FILES + rules["exclude"], "max_kb": rules["max_new_file_kb"]}
+    try:
+        cp = _ssh_bytes(host, "python3 -I - " + shlex.quote(json.dumps(opts)), 300, COLLECTOR.read_bytes())
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return None, [], str(exc)[-200:]
+    if cp.returncode != 0:
+        return None, [], cp.stderr.decode(errors="replace").strip()[-200:] or f"rc={cp.returncode}"
+    head, _, patch = cp.stdout[max(cp.stdout.find(PATCH_MARK), 0):].partition(b"\n")
+    try:
+        info = json.loads(head[len(PATCH_MARK):])
+    except ValueError:
+        return None, [], f"no patch header from {host}"
+    if hashlib.sha256(patch).hexdigest() != info["sha256"]:
+        return None, [], f"patch damaged on the way: {len(patch)} of {info['bytes']} bytes"
+    return patch, info["skipped"], ""
 
 
 def apply_patch(patch: Path, workdir: str) -> tuple[bool, str]:
@@ -429,13 +598,26 @@ def _run(argv: list[str], cwd: str, env: dict | None, timeout: int) -> tuple[str
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        out, _ = proc.communicate()
+        try:
+            out, _ = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            for stream in (proc.stdout, proc.stderr):
+                if stream:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            out = ""
         return (out or "").strip(), 124, "timeout"
 
 
 def _ssh(host: str, command: str, timeout: int) -> subprocess.CompletedProcess:
     return subprocess.run(ssh_argv(host, command), stdin=subprocess.DEVNULL, capture_output=True,
                           text=True, timeout=timeout)
+
+
+def _ssh_bytes(host: str, command: str, timeout: int, data: bytes) -> subprocess.CompletedProcess:
+    return subprocess.run(ssh_argv(host, command), input=data, capture_output=True, timeout=timeout)
 
 
 def run_remote(name: str, w: dict, prompt: str, edit: bool, workdir: str, timeout: int, outdir: Path,
@@ -451,6 +633,8 @@ def run_remote(name: str, w: dict, prompt: str, edit: bool, workdir: str, timeou
     jid = f"{time.strftime('%Y%m%d-%H%M%S')}-{re.sub(r'[^A-Za-z0-9._-]', '_', name)}-{uuid.uuid4().hex[:8]}"
     rdir = f"{home}/swarm-jobs/{jid}"
     extra: dict = {"host": host}
+    rules = patch_rules(cfg)
+    keep = False
     try:
         mk = _ssh(host, f"mkdir -p {shlex.quote(rdir)} && chmod 700 {shlex.quote(home + '/swarm-jobs')}", 30)
         if mk.returncode != 0:
@@ -464,40 +648,64 @@ def run_remote(name: str, w: dict, prompt: str, edit: bool, workdir: str, timeou
             if rs.returncode != 0:
                 raise OSError(f"{host}: rsync failed rc={rs.returncode}: {rs.stderr.strip()[-120:]}")
         if edit:
-            st = _ssh(host, baseline_cmd(rdir), 300)
+            st = _ssh_bytes(host, baseline_cmd(rdir, rules["exclude"]), 300, tracked_files(workdir))
             if st.returncode != 0:
-                raise OSError(f"{host}: baseline failed: {st.stderr.strip()[-120:]}")
-        argv, _ = build_cmd(w, prompt, edit, rdir, home=home)
+                raise OSError(f"{host}: baseline failed: {st.stderr.decode(errors='replace').strip()[-120:]}")
         local_cwd = workdir if os.path.isdir(workdir) else str(Path.home())
-        text, code, err, info = launch_remote(host, w, argv, rdir, home, edit, timeout, jid, local_cwd, cfg)
+        if edit and w.get("resume_args"):
+            text, code, err, info = run_resumed(host, w, prompt, rdir, home, timeout, jid, local_cwd, cfg)
+        else:
+            argv, _ = build_cmd(w, prompt, edit, rdir, home=home)
+            text, code, err, info = launch_remote(host, w, argv, rdir, home, edit, timeout, jid, local_cwd, cfg)
         extra.update(info)
         if edit and code == 0 and text:
-            diff = _ssh(host, diff_cmd(rdir), 120)
-            if diff.returncode != 0:
-                extra.update(applied=False, patch_note=f"could not read the change: {diff.stderr.strip()[-200:]}")
-            elif not diff.stdout.strip():
-                extra.update(applied=False, patch_note="worker changed no files")
+            diff, skipped, bad = fetch_patch(host, rdir, rules)
+            if skipped:
+                extra["patch_skipped"] = skipped
+            if diff is None:
+                keep = True
+                extra.update(applied=False, patch_failed=True,
+                             patch_note=f"could not read the change: {bad}; left on {host} in {rdir}")
+            elif not diff:
+                extra.update(applied=False, patch_note="no source change" + (" (see patch_skipped)" if skipped else
+                                                                             ", worker changed no files"))
             else:
                 patch = outdir / f"{jid}.patch"
-                patch.write_text(diff.stdout)
+                patch.write_bytes(diff)
                 applied, note = apply_patch(patch, workdir)
                 extra.update(patch=str(patch), applied=applied,
                              patch_note=f"applied to {workdir}" if applied else f"not applied: {note}")
+                if not applied:
+                    extra["patch_failed"] = True
+        elif edit:
+            # Failed for good (timeout, crash, resume cap): keep what it had done as a patch, never applied here.
+            diff, skipped, _ = fetch_patch(host, rdir, rules)
+            if diff:
+                patch = outdir / f"{jid}.partial.patch"
+                patch.write_bytes(diff)
+                extra.update(partial=True, patch=str(patch), applied=False,
+                             patch_note="partial work of an unfinished job, not applied")
+                if skipped:
+                    extra["patch_skipped"] = skipped
         return text, code, err, extra
     finally:
         try:
-            _ssh(host, f"rm -rf {shlex.quote(rdir)} {shlex.quote(rdir + '.git')}", 60)
+            if not keep:
+                _ssh(host, f"rm -rf {shlex.quote(rdir)} {shlex.quote(rdir + '.git')}", 60)
         except (subprocess.TimeoutExpired, OSError):
             pass
 
 
 def run_one(name: str, cfg: dict, prompt: str, edit: bool, workdir: str, timeout: int, outdir: Path,
             ship: bool = False) -> dict:
+    timeout = max(1, int(timeout))
     w = cfg["workers"][name]
+    prompt = scrub(prompt)
     start = time.time()
     outfile = outdir / f"{name}-{os.getpid()}-{threading.get_ident()}-{time.monotonic_ns()}.txt"
     extra: dict = {}
     if w.get("host"):
+        w = {"remote_path": cfg.get("remote_path"), **w}
         text, code, err, extra = run_remote(name, w, prompt, edit, workdir, timeout, outdir, ship, cfg)
     else:
         argv, env = build_cmd(w, prompt, edit, workdir)
@@ -506,7 +714,8 @@ def run_one(name: str, cfg: dict, prompt: str, edit: bool, workdir: str, timeout
     status = "ok" if code == 0 and text else "fail"
     if status == "ok" and len(text) < 2000 and DEAD_RE.search(text):
         status, err = "fail", text[:300]
-    if status == "fail" and QUOTA_RE.search(err + text[-2000:]):
+    refused = code == REFUSED_RC and bool(w.get("resume_args"))
+    if status == "fail" and not refused and QUOTA_RE.search(err + text[-2000:]):
         status = "quota"
         set_cooldown(name, int(cfg.get("quota_cooldown_s", 3600)))
     if status == "quota":
@@ -514,13 +723,57 @@ def run_one(name: str, cfg: dict, prompt: str, edit: bool, workdir: str, timeout
         if reset and any(reset.groups()):
             h, m, sec = (int(x or 0) for x in reset.groups())
             set_cooldown(name, h * 3600 + m * 60 + sec + 30)
-    elif status == "fail":
+    elif status == "fail" and not refused:  # a refused command says nothing about the worker's health
         set_cooldown(name, int(cfg.get("fail_cooldown_s", 300)))
+    if status == "fail" and extra.pop("partial", False):
+        status = "partial"
+    if extra.pop("patch_failed", False) and status == "ok":  # the work is done but is not in the dir here
+        status, err = "patch-failed", extra["patch_note"]
     return {
         "worker": name, "model": w.get("label", name), "status": status, "rc": code,
         "seconds": round(time.time() - start, 1), "output": str(outfile), "text": text[:4000],
         "error": err[-500:] if status != "ok" else "", **extra,
     }
+
+
+def journal_label(prompt: str) -> str:
+    """First non-empty prompt line, scrubbed of secrets, one line, at most 120 chars."""
+    line = next((ln for ln in scrub(prompt).splitlines() if ln.strip()), "")
+    return "".join(c if c.isprintable() else " " for c in line).strip()[:120]
+
+
+def journal(row: dict) -> None:
+    """Append one row to CACHE/jobs.jsonl under a file lock. Never lets a journal fault stop a job."""
+    try:
+        CACHE.mkdir(parents=True, exist_ok=True)
+        fd = os.open(CACHE / "jobs.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "ab") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            fh.write((json.dumps(row) + "\n").encode())
+    except OSError as exc:
+        print(f"swarm: job journal not written: {exc}", file=sys.stderr)
+
+
+def run_journaled(name: str, cfg: dict, prompt: str, kind: str, edit: bool, workdir: str, timeout: int,
+                  outdir: Path, ship: bool, ref: str = "") -> dict:
+    """run_one with a start row and an end row in the job journal (matched by "job")."""
+    w = cfg["workers"][name]
+    argv = w.get("argv_edit" if edit else "argv_read") or []
+    model = next((b for a, b in zip(argv, argv[1:]) if a == "--model"), w.get("label", name))
+    start = time.time()
+    base = {"job": uuid.uuid4().hex[:12], "ref": str(ref)[:80], "kind": kind, "worker": name,
+            "host": w.get("host") or socket.gethostname(), "model": model, "cwd": workdir,
+            "label": journal_label(prompt), "pid": os.getpid(), "start": round(start, 3)}
+    journal({"event": "start", **base})
+    end: dict = {"status": "error", "rc": None, "bytes": 0}
+    try:
+        res = run_one(name, cfg, prompt, edit, workdir, timeout, outdir, ship=ship)
+        end = {"status": res["status"], "rc": res["rc"], "bytes": os.path.getsize(res["output"]),
+               **{k: res[k] for k in ("resumes", "patch") if k in res}}
+        return res
+    finally:
+        now = time.time()
+        journal({"event": "end", **base, "end": round(now, 3), "seconds": round(now - start, 1), **end})
 
 
 def chain(kind: str, cfg: dict, edit: bool) -> list[str]:
@@ -552,7 +805,7 @@ def do_job(job: dict, cfg: dict, args, outdir: Path) -> list[dict]:
         return [{"worker": None, "status": "bad-job", "kind": kind, "job": job.get("id", ""),
                  "note": "fanout/timeout must be numbers", "skipped": []}]
     names = [job["worker"]] if job.get("worker") else chain(kind, cfg, edit)
-    results, skipped = [], []
+    results, skipped, partial = [], [], []
     for name in names:
         if len(results) >= fanout:
             break
@@ -571,20 +824,24 @@ def do_job(job: dict, cfg: dict, args, outdir: Path) -> list[dict]:
             results.append(row)
             continue
         try:
-            res = run_one(name, cfg, prompt, edit, workdir, timeout, outdir, ship=ship)
+            res = run_journaled(name, cfg, prompt, kind, edit, workdir, timeout, outdir, ship, job.get("id", ""))
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
             skipped.append(f"{name}: {exc}")
             continue
         res["kind"] = kind
-        if res["status"] == "ok":
+        if res["status"] in ("ok", "patch-failed"):  # patch-failed: work done, the leader merges it; no re-run
             results.append(res)
         else:
-            skipped.append(f"{name}: {res['status']} rc={res['rc']} {res['error'][:120]}")
+            skipped.append(f"{name}: {res['status']} rc={res['rc']} {res['error'][-120:] if res['rc'] == REFUSED_RC else res['error'][:120]}")
+            if res.get("patch"):
+                partial.append({"worker": name, "patch": res["patch"], "output": res["output"]})
     if not results:
         results.append({"worker": None, "status": "no-worker", "kind": kind,
                         "note": "every worker in the lane failed or is unavailable; the leader does it"})
     for r in results:
         r["skipped"] = skipped
+        if partial:
+            r["partial"] = partial
         r["job"] = job.get("id", "")
     return results
 
@@ -635,6 +892,9 @@ def skill_names(src: Path, excludes: list[str]) -> tuple[list[str], list[str]]:
     return kept, dropped
 
 
+AGY_EDIT_SETTINGS = f"~/{LEAF_DIR}/agy-edit.json"
+
+
 def local_bin(name: str) -> str:
     """This machine's binary for a leaf tool ('' when absent)."""
     home_bin = Path.home() / ".local" / "bin" / name
@@ -650,11 +910,13 @@ def bin_version(path: str) -> str:
     return (cp.stdout.strip().splitlines() or [""])[0] if cp.returncode == 0 else ""
 
 
-def leaf_config_spec(bins: dict[str, str]) -> dict:
+def leaf_config_spec(bins: dict[str, str], agy_edit: dict | None = None) -> dict:
     """What leaf_config.py merges on the host: the leaf guard for Claude Code and agy, agy's skills
     entry, and (when shipped) rtk hooks and the tokensave MCP. Each tool entry carries "needs": a check
     leaf_config.py runs on the host first, so a tool that does not run there is never wired.
-    No proxy URL (that is per job), no credentials."""
+    agy_edit = the command allow/deny lists for agy edit jobs (setup_host "agy_edit_permissions"). They go
+    to our own AGY_EDIT_SETTINGS file, which only argv_edit passes (`agy --settings`), so read jobs and
+    hand-run agy keep their own rules. No proxy URL (that is per job), no credentials."""
     guard = "python3 -I {home}/" + LEAF_DIR + "/leaf_guard.py"
     rtk = "{home}/.local/bin/rtk"
     checks: dict = {}
@@ -674,6 +936,9 @@ def leaf_config_spec(bins: dict[str, str]) -> dict:
              {"path": "~/.gemini/config/hooks.json", "kind": "agy-hooks", "groups": agy_groups},
              {"path": "~/.gemini/config/skills.json", "kind": "agy-skills",
               "entries": [{"path": "~/.agents/skills"}]}]
+    if agy_edit:
+        files.append({"path": AGY_EDIT_SETTINGS, "kind": "agy-permissions",
+                      "permissions": {k: v for k, v in agy_edit.items() if not k.startswith("_")}})
     if "tokensave" in bins:
         checks["tokensave"] = {"argv": ["{home}/.local/bin/tokensave", "--version"]}
         ts = {"command": "{home}/.local/bin/tokensave", "args": ["serve"]}
@@ -726,7 +991,7 @@ def setup_host_steps(host: str, cfg: dict, bins: dict[str, str] | None = None) -
                                                     f'[ "$v" = {shlex.quote(ver)} ] && echo HAVE_BIN || echo NEED_BIN; '
                                                     "command -v zstd >/dev/null && echo HAS_ZSTD; true")))
     steps.append(("config", ssh_argv(host, f"python3 ~/{LEAF_DIR}/leaf_config.py apply "
-                                           + shlex.quote(json.dumps(leaf_config_spec(bins), separators=(",", ":"))))))
+                                           + shlex.quote(json.dumps(leaf_config_spec(bins, sh.get("agy_edit_permissions")), separators=(",", ":"))))))
     return steps
 
 
@@ -853,7 +1118,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--fanout", type=int, default=1)
     p.add_argument("--timeout", type=int, default=900)
     p.add_argument("--batch", help="JSON-lines file, - for stdin")
-    p.add_argument("--parallel", type=int, default=0, help="max jobs at once (default from routing.json)")
+    p.add_argument("--parallel", type=int, default=0, help="max jobs at once (default from swarm.json)")
     p.add_argument("--probe", action="store_true")
     p.add_argument("--live", action="store_true", help="with --probe: send each worker a one-line test prompt")
     p.add_argument("--dry-run", action="store_true")

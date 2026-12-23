@@ -16,7 +16,7 @@
 #   swarm config -> ${XDG_CONFIG_HOME:-$HOME/.config}/swarm/swarm.json (only if you have none;
 #                   yours is never overwritten or removed)
 #   leaf files   -> ${XDG_DATA_HOME:-$HOME/.local/share}/swarm/ (leaf_guard.py, leaf_config.py,
-#                   wsl_ssh_proxy.py: what `swarm --setup-host` ships, and the WSL ssh helper)
+#                   patch_collect.py, wsl_ssh_proxy.py: what swarm ships to a host, and the WSL ssh helper)
 # with CFG=${CLAUDE_CONFIG_DIR:-$HOME/.claude}.
 #
 # Safety: an existing file that differs is moved to <file>.bak.<timestamp> before it is
@@ -120,7 +120,7 @@ if [ "$grok" -eq 1 ]; then place "$here/bin/grok-leaf" "$BIN/grok-leaf"; fi
 if [ "$swarm" -eq 1 ]; then
   place "$here/swarm/swarm.py" "$BIN/swarm"
   place "$here/swarm/swarm-openai-chat" "$BIN/swarm-openai-chat"
-  for f in leaf_guard.py leaf_config.py wsl_ssh_proxy.py; do place "$here/swarm/$f" "$SWARM_DATA/$f"; done
+  for f in leaf_guard.py leaf_config.py patch_collect.py wsl_ssh_proxy.py; do place "$here/swarm/$f" "$SWARM_DATA/$f"; done
   if [ -e "$SWARM_CFG" ]; then
     say "keep    $SWARM_CFG (your own config)"
   else

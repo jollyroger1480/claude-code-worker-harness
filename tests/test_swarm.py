@@ -122,6 +122,52 @@ class SwarmTests(unittest.TestCase):
         rows = self.run_swarm("--dry-run", "-k", "review", "--edit", "--fanout", "4", "x")
         self.assertEqual([r["worker"] for r in rows], ["c"])
 
+    def journal_rows(self) -> list[dict]:
+        path = self.tmp / "cache" / "jobs.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_journal_has_a_start_and_end_row_per_worker_run(self) -> None:
+        self.cfg["workers"]["c"]["argv_read"] += ["--model", "m-1"]
+        self.run_swarm("-k", "code", "-C", str(self.tmp), "fix it")
+        a0, a1, c0, c1 = self.journal_rows()
+        self.assertEqual([r["event"] for r in (a0, a1, c0, c1)], ["start", "end", "start", "end"])
+        self.assertEqual((a1["worker"], a1["status"], a1["rc"]), ("a", "quota", 1))
+        self.assertEqual((c1["worker"], c1["status"], c1["rc"], c1["model"]), ("c", "ok", 0, "m-1"))
+        self.assertEqual(c0["job"], c1["job"])
+        self.assertNotEqual(a0["job"], c0["job"])
+        self.assertEqual((c0["cwd"], c0["kind"], c0["label"], c0["pid"]), (str(self.tmp), "code", "fix it", os.getpid()))
+        self.assertGreater(c1["bytes"], 0)
+        self.assertGreaterEqual(c1["end"], c1["start"])
+        self.assertEqual((self.tmp / "cache" / "jobs.jsonl").stat().st_mode & 0o777, 0o600)
+
+    def test_journal_never_holds_the_prompt_body_or_a_secret(self) -> None:
+        key = "sk-ant-" + "A1b2" * 10
+        self.run_swarm("-w", "c", f"\nuse {key} for {'x' * 300}\nBODY-LINE-TWO")
+        raw = (self.tmp / "cache" / "jobs.jsonl").read_text()
+        self.assertNotIn(key, raw)
+        self.assertNotIn("BODY-LINE-TWO", raw)
+        self.assertEqual({len(r["label"]) for r in self.journal_rows()}, {120})
+
+    def test_journal_end_row_when_the_worker_cannot_start(self) -> None:
+        with mock.patch.object(swarm, "run_one", side_effect=OSError("host gone")):
+            self.run_swarm("-w", "c", "x")
+        self.assertEqual([(r["event"], r.get("status")) for r in self.journal_rows()], [("start", None), ("end", "error")])
+
+    def test_journal_fault_does_not_stop_the_job_and_dry_run_writes_none(self) -> None:
+        self.run_swarm("--dry-run", "-w", "c", "x")
+        self.assertEqual(self.journal_rows(), [])
+        (self.tmp / "cache" / "jobs.jsonl").mkdir(parents=True)
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(self.run_swarm("-w", "c", "x")[0]["status"], "ok")
+
+    def test_journal_rows_stay_whole_with_parallel_jobs(self) -> None:
+        jobs = self.tmp / "many.jsonl"
+        jobs.write_text("".join(json.dumps({"worker": "d", "prompt": f"job {i}"}) + "\n" for i in range(20)))
+        self.run_swarm("--batch", str(jobs), "--parallel", "8")
+        rows = self.journal_rows()
+        self.assertEqual(len(rows), 40)
+        self.assertEqual(len({r["job"] for r in rows}), 20)
+
     def test_error_reply_with_exit_0_is_a_failure(self) -> None:
         rows = self.run_swarm("-w", "broke", "x")
         self.assertEqual(rows[0]["status"], "no-worker")
@@ -248,6 +294,29 @@ class SwarmTests(unittest.TestCase):
                 self.assertIn(name, cfg["workers"], lane)
         for w in cfg["workers"].values():
             self.assertTrue(w["cost"] == "free" or w.get("allowed"), w)
+
+    def test_scrub_redacts_keys(self) -> None:
+        text = ("use sk-ant-" + "abcd0123" * 4 + " and ghp_" + "a" * 36 + "\n"
+                "OPENAI_API_KEY=supersecretvalue\nAuthorization: Bearer abcdefghijklmnopqrstuvwxyz123\n"
+                "commit 0123456789abcdef0123456789abcdef01234567 is fine")
+        out = swarm.scrub(text)
+        for leak in ("sk-ant-abcd", "ghp_aaa", "supersecretvalue", "abcdefghijklmnopqrstuvwxyz123"):
+            self.assertNotIn(leak, out)
+        self.assertIn("OPENAI_API_KEY=[REDACTED]", out)
+        self.assertIn("Bearer [REDACTED]", out)
+        self.assertIn("0123456789abcdef0123456789abcdef01234567", out)
+
+    def test_scrub_named_secrets_anywhere_any_case(self) -> None:
+        cases = {
+            "password: hunter2hunter2": "password: [REDACTED]",
+            'cfg = {"api_key": "abcd1234efgh", "n": 3}': 'cfg = {"api_key": "[REDACTED]", "n": 3}',
+            "db_pwd='s3cr3t-value' rest": "db_pwd='[REDACTED]' rest",
+            "curl https://h/x?token=abcdefgh123&y=1": "curl https://h/x?token=[REDACTED]&y=1",
+            "X-Auth-Token: abcdefghijk": "X-Auth-Token: [REDACTED]",
+            "  run with Client_Secret = zz99yy88xx77": "  run with Client_Secret = [REDACTED]",
+        }
+        for text, want in cases.items():
+            self.assertEqual(swarm.scrub(text), want, text)
 
 
 class OpenAIChatHelperTests(unittest.TestCase):
@@ -486,8 +555,233 @@ class RemoteTests(unittest.TestCase):
         r = rows[0]
         self.assertFalse(r["applied"])
         self.assertIn("not applied", r["patch_note"])
+        self.assertEqual(r["status"], "patch-failed", r)
+        self.assertIn("not applied", r["error"])
+        self.assertEqual((self.journal_end()["status"], self.journal_end()["patch"]), ("patch-failed", r["patch"]))
         self.assertIn("+two", Path(r["patch"]).read_text())
         self.assertEqual((repo / "sub" / "a.txt").read_text(), "someone else changed it\n")
+
+    def test_patch_failed_is_not_handed_to_another_worker_and_exits_nonzero(self) -> None:
+        repo = self.make_repo()
+        self.remote_worker('echo two >> a.txt; echo changed', edit=True)
+        self.cfg["workers"]["r2"] = dict(self.cfg["workers"]["r"])
+        self.cfg["lanes"]["code"] = ["r", "r2"]
+        with mock.patch.object(swarm, "apply_patch", return_value=(False, "conflict")), \
+                redirect_stdout(io.StringIO()) as buf:
+            rc = swarm.main(["-k", "code", "-C", str(repo / "sub"), "--edit", "x"])
+        rows = [json.loads(ln) for ln in buf.getvalue().splitlines()]
+        self.assertEqual([(r["worker"], r["status"]) for r in rows], [("r", "patch-failed")])
+        self.assertEqual(rows[0]["skipped"], [])
+        self.assertEqual(rc, 1)
+
+    def test_change_that_cannot_be_read_back_is_patch_failed_and_stays_on_the_host(self) -> None:
+        repo = self.make_repo()
+        self.remote_worker('echo two >> a.txt; rm -rf "$(pwd).git"; echo done', edit=True)
+        r = self.run_swarm("-w", "r", "-C", str(repo / "sub"), "--edit", "x")[0]
+        self.assertEqual(r["status"], "patch-failed", r)
+        left = [d for d in (self.rhome / "swarm-jobs").iterdir()]
+        self.assertEqual(len(left), 1)
+        self.assertIn(str(left[0]), r["patch_note"])
+        self.assertIn("two", (left[0] / "a.txt").read_text())
+
+    def test_patch_has_changes_and_new_source_never_tool_state_or_build_output(self) -> None:
+        proj = self.tmp / "proj"
+        (proj / ".tokensave").mkdir(parents=True)
+        (proj / ".gitignore").write_text("*.log\n!*.env\n")
+        (proj / "main.c").write_text("int a;\n")
+        (proj / "kept.log").write_text("tracked although ignored\n")
+        (proj / "img.bin").write_bytes(b"\0\1\2")
+        (proj / ".tokensave" / "t.db").write_text("before\n")
+        (proj / "mine.txt").write_text("untracked here\n")
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        subprocess.run(["git", "init", "-q"], cwd=proj, check=True)
+        subprocess.run(["git", "add", "-f", ".gitignore", "main.c", "kept.log", "img.bin"], cwd=proj, check=True)
+        subprocess.run([*git, "commit", "-qm", "x"], cwd=proj, check=True)
+        self.cfg["patch"] = {**swarm.json.loads((ROOT / "swarm" / "swarm.json").read_text())["patch"], "max_new_file_kb": 8}
+        self.remote_worker(
+            'echo "int b;" >> main.c; echo more >> kept.log; printf "\\0\\3" > img.bin; echo more >> mine.txt\n'
+            'mkdir -p src/new; echo "int c;" > src/new/c.c; ln -s ../main.c src/link.c; echo sp > "src/a b.c"\n'
+            'echo after >> .tokensave/t.db; echo wal > .tokensave/t.db-wal; echo x > run.log\n'
+            # any dir name, found by its marker; the source copies in it are build scratch too
+            'mkdir -p _swbuild/deep; touch _swbuild/CMakeCache.txt; echo "int z;" > _swbuild/deep/z.c\n'
+            'mkdir -p tgt2/debug; touch tgt2/CACHEDIR.TAG; echo x > tgt2/debug/x.txt\n'
+            'printf "ELF\\0" > tool; head -c 9000 /dev/zero | tr "\\0" a > big.txt; ln -s /etc abs; ln -s ../../.env esc; echo k > new.env\n'
+            'git init -q nested; echo n > nested/n.c\n'
+            'git add -Af . ; echo done', edit=True)  # staging everything must not matter
+        r = self.run_swarm("-w", "r", "-C", str(proj), "--edit", "x")[0]
+        self.assertEqual((r["status"], r["applied"]), ("ok", True), r)
+        names = subprocess.run(["git", "apply", "--numstat", r["patch"]], cwd=proj, capture_output=True,
+                               text=True, check=True).stdout
+        self.assertEqual({ln.split("\t")[2] for ln in names.splitlines()},
+                         {"main.c", "kept.log", "img.bin", "mine.txt", "src/new/c.c", "src/link.c", "src/a b.c"})
+        self.assertEqual((proj / "img.bin").read_bytes(), b"\0\3")
+        self.assertEqual((proj / ".tokensave" / "t.db").read_text(), "before\n")
+        said = "\n".join(r["patch_skipped"])
+        for want in ("_swbuild/ (build dir, has CMakeCache.txt, 2 files)", "tgt2/ (build dir, has CACHEDIR.TAG",
+                     "tool (binary)", "big.txt (over 8 KB)", "abs (absolute symlink)", "esc (escaping symlink)", "nested/ (nested git repo)",
+                     "run.log (ignored)", "new.env (ignored)"):
+            self.assertIn(want, said)
+        self.assertNotIn("t.db (", said)  # shipped tool state is not news
+
+    def test_new_file_next_to_tracked_files_is_source_even_with_a_build_marker(self) -> None:
+        repo = self.make_repo()
+        self.remote_worker('touch sub/CMakeCache.txt CMakeCache.txt; echo n > sub/n.c; echo done', edit=True)
+        self.run_swarm("-w", "r", "-C", str(repo), "--edit", "x")
+        self.assertTrue((repo / "sub" / "n.c").exists())
+
+    def test_only_junk_written_reports_no_source_change(self) -> None:
+        repo = self.make_repo()
+        self.remote_worker('mkdir .tokensave; echo x > .tokensave/a.json; echo done', edit=True)
+        r = self.run_swarm("-w", "r", "-C", str(repo / "sub"), "--edit", "x")[0]
+        self.assertEqual((r["status"], r["applied"], r["patch_skipped"]), ("ok", False, [".tokensave/ (ignored)"]), r)
+        self.assertIn("no source change", r["patch_note"])
+
+    def test_patch_bytes_survive_the_trip(self) -> None:
+        proj = self.tmp / "crlf"
+        proj.mkdir()
+        (proj / ".gitattributes").write_text("* text=auto\n")
+        (proj / "dos.c").write_bytes(b"one\r\ntwo\r\n")
+        (proj / "latin.txt").write_bytes(b"caf\xe9\n")
+        self.remote_worker('printf "three\\r\\n" >> dos.c; printf "\\351\\n" >> latin.txt\n'
+                           'printf "a\\rb\\r\\n" > new.txt; echo done', edit=True)
+        r = self.run_swarm("-w", "r", "-C", str(proj), "--edit", "x")[0]
+        self.assertEqual((r["status"], r["applied"]), ("ok", True), r)
+        self.assertEqual((proj / "dos.c").read_bytes(), b"one\r\ntwo\r\nthree\r\n")
+        self.assertEqual((proj / "latin.txt").read_bytes(), b"caf\xe9\n\xe9\n")
+        self.assertEqual((proj / "new.txt").read_bytes(), b"a\rb\r\n")
+
+    def test_remote_path_has_configured_dirs_that_exist_on_the_host(self) -> None:
+        for d in (".cargo/bin", ".nvm/versions/node/v24/bin"):
+            (self.rhome / d).mkdir(parents=True)
+        fake("cargo", "echo cargo-ok", self.rhome / ".cargo" / "bin")
+        self.cfg["remote_path"] = ["~/.local/bin", "~/.cargo/bin", "~/go/bin", "~/.nvm/versions/node/*/bin"]
+        for edit in (False, True):
+            self.remote_worker('cargo --version; echo "P=$PATH"', edit=edit)
+            r = self.run_swarm("-w", "r", *(["-C", str(self.make_repo()), "--edit"] if edit else []), "x")[0]
+            self.assertIn("cargo-ok", r["text"], r)
+            self.assertIn(f"P={self.rhome}/.cargo/bin:{self.rhome}/.nvm/versions/node/v24/bin:" + os.environ["PATH"],
+                          r["text"])
+
+    def test_remote_path_entries_cannot_carry_shell_code(self) -> None:
+        for bad in ("~/x;id", "$(id)", "rel/bin", "~/a b"):
+            with self.assertRaises(ValueError):
+                swarm.remote_path({"remote_path": [bad]}, "/home/user")
+
+    def test_example_config_toolchain_dirs_reach_every_remote_worker(self) -> None:
+        real = json.loads((ROOT / "swarm" / "swarm.json").read_text())
+        for d in ("~/.local/bin", "~/.cargo/bin", "~/go/bin"):
+            self.assertIn(d, real["remote_path"])
+        for name, w in real["workers"].items():
+            if w.get("host"):
+                self.assertNotIn("remote_path", w, name)  # one list for all, no per-worker drift
+        swarm.remote_path(real, "/home/user")
+
+    def agy_worker(self, refusals: int, extra: str = "", refusal_text: str = "") -> Path:
+        """Fake agy: run n appends n to work.txt; the first <refusals> runs end as agy ends after a refused
+        command (exit 0, denied_actions, stderr notice). Its argv goes to calls.txt."""
+        n, calls = self.tmp / "n", self.tmp / "calls.txt"
+        self.remote_worker(
+            f'i=$(cat {n} 2>/dev/null || echo 0); i=$((i+1)); echo $i > {n}\n'
+            f'printf "%s|" "$@" >> {calls}; printf "\\036" >> {calls}\n'
+            f'echo "work $i" >> work.txt\n{extra}\n'
+            f'if [ $i -le {refusals} ]; then\n'
+            "  echo 'jetski: no output produced - a tool required the \"command\" permission that headless mode"
+            " cannot prompt for, so it was auto-denied.' >&2\n"
+            '  echo \'{"conversation_id":"conv-1","status":"SUCCESS","response":"' + refusal_text +
+            '","denied_actions":[{"action":"command"}]}\'\n'
+            'else printf "%s\\n" \'{"conversation_id":"conv-1","status":"SUCCESS","response":"all done\\n"}\'; fi', edit=True)
+        self.cfg["workers"]["r"].update(prompt_prefix_edit="LIMITS: ",
+                                        resume_args=["--conversation", "{conversation}"])
+        return calls
+
+    def journal_end(self) -> dict:
+        return json.loads((self.tmp / "cache" / "jobs.jsonl").read_text().splitlines()[-1])
+
+    def test_refused_command_resumes_same_conversation(self) -> None:
+        for said in ("", "I will first look around."):  # agy may have written a sentence before the refusal
+            with self.subTest(said=said):
+                for f in ("n", "calls.txt"):
+                    (self.tmp / f).unlink(missing_ok=True)
+                calls = self.agy_worker(2, refusal_text=said)
+                proj = Path(tempfile.mkdtemp(dir=self.tmp))
+                r = self.run_swarm("-w", "r", "-C", str(proj), "--edit", "do it")[0]
+                self.assertEqual((r["status"], r["text"], r["resumes"]), ("ok", "all done", 2), r)
+                self.assertTrue(r["applied"], r)
+                self.assertEqual((proj / "work.txt").read_text(), "work 1\nwork 2\nwork 3\n")  # one job dir
+                runs = [c.split("|") for c in calls.read_text().split("\036")[:-1]]
+                self.assertEqual(runs[0][0], "LEAF: LIMITS: do it")
+                self.assertNotIn("--conversation", runs[0])
+                for run in runs[1:]:
+                    self.assertEqual(run[0], swarm.RESUME_PROMPT)
+                    self.assertEqual(run[-3:-1], ["--conversation", "conv-1"])
+                self.assertEqual((self.journal_end()["status"], self.journal_end()["resumes"]), ("ok", 2))
+
+    def test_resume_cap_returns_partial_patch(self) -> None:
+        self.cfg["max_resumes"] = 1
+        self.agy_worker(99, refusal_text="hit a rate limit check")  # refusal text is not a quota error
+        proj = Path(tempfile.mkdtemp(dir=self.tmp))
+        r = self.run_swarm("-w", "r", "-C", str(proj), "--edit", "do it")[0]
+        self.assertEqual(r["status"], "no-worker", r)
+        self.assertIn("r: partial", r["skipped"][0])
+        self.assertIn("1 resumes, stopped: cap 1", r["skipped"][0])
+        self.assertIn("+work 2", Path(r["partial"][0]["patch"]).read_text())
+        self.assertEqual(list(proj.iterdir()), [])  # not applied
+        end = self.journal_end()
+        self.assertEqual((end["status"], end["resumes"], end["patch"]), ("partial", 1, r["partial"][0]["patch"]))
+        self.assertEqual(swarm.cooling("r"), 0)
+        self.assertEqual(list((self.rhome / "swarm-jobs").iterdir()), [])
+
+    def test_failed_edit_job_without_resume_returns_partial_patch(self) -> None:
+        self.remote_worker('echo "half done" >> work.txt\necho boom >&2; exit 3', edit=True)
+        proj = Path(tempfile.mkdtemp(dir=self.tmp))
+        r = self.run_swarm("-w", "r", "-C", str(proj), "--edit", "do it")[0]
+        self.assertIn("r: partial rc=3", r["skipped"][0])
+        self.assertIn("+half done", Path(r["partial"][0]["patch"]).read_text())
+        self.assertEqual(list(proj.iterdir()), [])  # not applied
+        self.assertEqual(list((self.rhome / "swarm-jobs").iterdir()), [])
+
+    def test_resume_stays_inside_the_job_timeout(self) -> None:
+        calls = self.agy_worker(99)
+        proj = Path(tempfile.mkdtemp(dir=self.tmp))
+        r = self.run_swarm("-w", "r", "-C", str(proj), "--edit", "--timeout", "20", "do it")[0]
+        self.assertIn("stopped: job timeout", r["skipped"][0])
+        self.assertEqual(calls.read_text().count("\036"), 1)
+
+    def test_crash_without_refusal_is_not_resumed(self) -> None:
+        calls = self.agy_worker(0, extra="echo boom >&2; exit 3")
+        proj = Path(tempfile.mkdtemp(dir=self.tmp))
+        r = self.run_swarm("-w", "r", "-C", str(proj), "--edit", "do it")[0]
+        self.assertIn("r: partial rc=3", r["skipped"][0])
+        self.assertEqual(calls.read_text().count("\036"), 1)
+        self.assertGreater(swarm.cooling("r"), 0)
+
+    def test_git_works_in_job_dir_of_a_worktree(self) -> None:
+        repo = self.make_repo()
+        wt = self.tmp / "wt"
+        subprocess.run(["git", "worktree", "add", "-q", str(wt)], cwd=repo, check=True)
+        pointer = (wt / ".git").read_text()
+        plain = self.tmp / "plain"  # no .git at all
+        plain.mkdir()
+        self.remote_worker(
+            'echo two >> new.txt; git status --short; git log -1 --format=%s; echo "gd=$GIT_DIR"\n'
+            'git clone -q . "$HOME/clone" && rm -rf "$HOME/clone" && echo cloned\n'
+            # a commit by the worker must not hide its change from the patch
+            'git add -A; git -c user.name=x -c user.email=x@x commit -qm mine; echo three >> new.txt; git diff', edit=True)
+        for d in (wt, plain):
+            r = self.run_swarm("-w", "r", "-C", str(d), "--edit", "x")[0]
+            self.assertEqual(r["status"], "ok", r)
+            for want in ("?? new.txt", "swarm base", "gd=\n", "cloned", "+three"):
+                self.assertIn(want, r["text"])
+            self.assertTrue(r["applied"], r)
+            self.assertEqual((d / "new.txt").read_text(), "two\nthree\n")
+            self.assertNotIn("gitdir", Path(r["patch"]).read_text())
+        self.assertEqual((wt / ".git").read_text(), pointer)
+
+    def test_real_git_dir_is_left_alone(self) -> None:
+        repo = self.make_repo()
+        self.remote_worker('git log -1 --format=%s; [ -d .git ] && echo isdir', edit=True)
+        r = self.run_swarm("-w", "r", "-C", str(repo), "--edit", "x")[0]
+        self.assertEqual(r["text"], "x\nisdir", r)
 
     def test_read_job_without_dir_ships_nothing(self) -> None:
         self.remote_worker("ls -A | wc -l")
@@ -874,6 +1168,93 @@ class LeafConfigTests(unittest.TestCase):
         self.assertEqual([f["path"] for f in files], ["/x"])
         self.assertEqual([h["command"] for h in files[0]["hooks"]], ["a"])
         self.assertEqual(len(notes), 3)
+
+
+class EditCommandAllowlistTests(unittest.TestCase):
+    """Remote edit jobs run build/test commands from a scoped allowlist, never a blanket bypass."""
+    BANNED = ("ssh", "scp", "rsync", "curl", "wget", "sudo", "systemctl", "crontab")
+    AGENTS = ("claude", "agy", "swarm", "bash", "sh", "rtk", "rm")
+
+    def setUp(self) -> None:
+        self.cfg = json.loads((ROOT / "swarm" / "swarm.json").read_text())
+        self.perms = self.cfg["setup_host"]["agy_edit_permissions"]
+
+    def agy_allows(self, cmd: str) -> bool:
+        """agy's documented matching for one simple command: word prefix; regex: per word, anchored."""
+        import re
+        words = cmd.split()
+        for rule in self.perms["allow"]:
+            body = rule[len("command("):-1].replace("{home}", "/home/user")
+            rx = body.startswith("regex:")
+            want = body[len("regex:"):].split() if rx else body.split()
+            if len(words) >= len(want) and all(
+                    re.fullmatch(p, w) if rx else p == w for p, w in zip(want, words)):
+                return True
+        return False
+
+    def test_no_blanket_bypass_on_any_worker(self) -> None:
+        text = json.dumps(self.cfg)
+        for bad in ("skip-permissions", "bypassPermissions", "always-proceed", "command(*)", "yolo"):
+            self.assertNotIn(bad, text)
+
+    def test_agy_edit_only_settings_file(self) -> None:
+        for name in ("agy@worker1",):
+            w = self.cfg["workers"][name]
+            self.assertEqual(w["argv_edit"][w["argv_edit"].index("--settings") + 1], swarm.AGY_EDIT_SETTINGS)
+            self.assertNotIn("--settings", w["argv_read"])
+        self.assertEqual(self.perms["deny"], [f"command({b})" for b in self.BANNED])
+
+    def test_agy_rules(self) -> None:
+        job = "/home/user/swarm-jobs/j1"
+        for ok in ("g++ a.cpp -o a", "./a", "./build/a.out x", "git diff", "rtk git status", "taskset -c 0,1 make",
+                   "taskset 0x3 ./a", "mkdir -p build/x", "touch a.txt", f"cp a.txt {job}/b.txt", "cp -r src out",
+                   "mv a b"):
+            self.assertTrue(self.agy_allows(ok), ok)
+        for bad in ("ssh h", "curl x", "sudo ls", "rm -rf /x", "claude -p x", "swarm x", "bash -c x", "rtk ssh h",
+                    "rtk bypass ls", "git push", "taskset -c 0 ssh h", "../a", "./../a", "/usr/bin/x", "mkdir -p /etc/x",
+                    "touch /etc/x", "cp a /etc/x", "cp -r a ../x", "mv /etc/x a", "cp -t /etc a"):
+            self.assertFalse(self.agy_allows(bad), bad)
+
+    def test_read_only_commands_are_allowed_and_wrappers_are_not(self) -> None:
+        for c in ("df", "free", "dpkg -l", "ldd", "sha256sum", "xxd", "ps", "rtk df", "rtk ps"):
+            self.assertTrue(self.agy_allows(c + " x"), c)
+        for bad in ("env", "xargs", "bash", "sh", "rm", "timeout", "nice", "time", "dpkg", "rtk"):
+            self.assertFalse(self.agy_allows(bad + " x"), bad)
+
+    def test_agy_edit_workers_resume_and_carry_shell_limits(self) -> None:
+        self.assertEqual(self.cfg["max_resumes"], 4)
+        for name in ("agy@worker1",):
+            w = self.cfg["workers"][name]
+            self.assertEqual(w["resume_args"], ["--conversation", "{conversation}"])
+            self.assertEqual(w["argv_edit"][w["argv_edit"].index("--output-format") + 1], "json")
+            edit = swarm.build_cmd(w, "JOB", True, "/j", home="/h")[0][2]
+            for part in ("no cd", "no rm", "inside the job dir", "must not be retried"):
+                self.assertIn(part, edit)
+            self.assertTrue(edit.endswith("JOB"))
+            self.assertNotIn("Shell limits", swarm.build_cmd(w, "JOB", False, "/j", home="/h")[0][2])
+
+    def test_leaf_config_writes_agy_edit_settings_idempotently(self) -> None:
+        import leaf_config
+        f = next(x for x in swarm.leaf_config_spec({}, self.perms)["files"] if x["kind"] == "agy-permissions")
+        self.assertFalse(any(x["kind"] == "agy-permissions" for x in swarm.leaf_config_spec({})["files"]))
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "leaf", "agy-edit.json")
+            f = {**f, "path": path}
+            self.assertIn("updated", leaf_config.apply_file(f, d))
+            self.assertIn("unchanged", leaf_config.apply_file(f, d))
+            with open(path) as fh:
+                got = json.load(fh)
+            self.assertNotIn("{home}", json.dumps(got))
+            self.assertIn("command(g++)", got["permissions"]["allow"])
+            # a rule dropped from the spec goes away; other keys stay
+            got["model"] = "x"
+            with open(path, "w") as fh:
+                json.dump(got, fh)
+            leaf_config.apply_file({**f, "permissions": {"allow": ["command(ls)"]}}, d)
+            with open(path) as fh:
+                new = json.load(fh)
+            self.assertEqual((new["model"], new["permissions"]["allow"]), ("x", ["command(ls)"]))
+            self.assertEqual(new["permissions"]["deny"], self.perms["deny"])
 
 
 class WslProxyTests(unittest.TestCase):

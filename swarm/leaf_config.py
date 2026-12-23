@@ -84,11 +84,20 @@ def merge_agy_skills(data: dict, entries: list[dict]) -> dict:
     return out
 
 
+def merge_agy_permissions(data: dict, permissions: dict) -> dict:
+    """agy settings JSON {"permissions": {"allow": [...], "deny": [...]}}: the lists named here are set
+    whole, so a rule taken out of the spec goes away on the next run. Other lists and keys stay."""
+    out = copy.deepcopy(data)
+    out.setdefault("permissions", {}).update(copy.deepcopy(permissions))
+    return out
+
+
 MERGERS = {
     "claude-hooks": lambda d, f: merge_claude_hooks(d, f["hooks"]),
     "mcp": lambda d, f: merge_mcp(d, f["servers"]),
     "agy-hooks": lambda d, f: merge_agy_hooks(d, f["groups"]),
     "agy-skills": lambda d, f: merge_agy_skills(d, f["entries"]),
+    "agy-permissions": lambda d, f: merge_agy_permissions(d, f["permissions"]),
 }
 
 
