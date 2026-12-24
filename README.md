@@ -25,9 +25,10 @@ Every `Agent` (or `Task`) call goes through one PreToolUse hook, `hooks/model-ro
 | Role | Worker (`agents/*.md`) | Default model | Effort | Tools | Gets |
 |---|---|---|---|---|---|
 | Lead | the main session | your session model | your session level | all | planning, judgment, final checks |
-| Execution | `opus-worker` | `opus` | `medium` | all | code changes, file edits, running a task |
+| Execution | `opus-worker` | `opus` | `high` | all | code changes, file edits, running a task |
 | Architecture | `architect` | `opus` | `xhigh` | all | design decisions, plan reviews |
 | Review | `code-reviewer`, `security-reviewer` | `opus` | `high` | read-only | review a diff, a patch or a worker's code |
+| Deep | `mythos-worker` | `claude-mythos-5-2[1m]` | `xhigh` | all | the hardest jobs, and only when the lead names it |
 | Read | `routine-worker` | `sonnet` | `low` | read-only | read a document or log and report back |
 | Lookup | `quick-worker` | `haiku` | `low` | read-only | status, grep, where-is questions |
 | Free workers | `swarm` (outside Claude) | whatever you configure | - | per worker | bounded leaf jobs: tests, drafts, summaries, second-opinion reviews |
@@ -45,6 +46,7 @@ Rules the guard applies:
 - Review is checked before execution, so "review this patch" goes to `code-reviewer`, and "security review of ..." goes to `security-reviewer`. A job that opens with an edit verb ("Fix the code-review findings in parser.py", "Apply the security review fixes") is execution and goes to `opus-worker`.
 - Hard-thinking words in the job (solve, debug, investigate, audit and similar) are never sent to the read or lookup worker.
 - **Opus cap for shared-pool leaders.** If a spawn asks for a Fable or Mythos model, the pick is dropped (or set to `opus` for built-in types like `Plan`), because those models share one usage pool with a Fable or Mythos lead. `OPUS-REASON:` in the prompt keeps the pick. The markers and the cap live in `subagent_model_cap` in `routing.json`.
+- `mythos-worker` runs only when the lead names it; no keyword sends a job there. It uses the most quota, and it needs a plan with Mythos access: without that, delete `agents/mythos-worker.md` or change its `model:` line.
 - `subagent_type: lowtier` is denied with a message that points Claude to the `lowtier` skill, because that work should not start a Claude sub-agent at all.
 - Built-in types `Explore`, `Plan`, `fork`, `claude-code-guide`, `statusline-setup` and `web-fetch` pass through untouched, apart from the Opus cap.
 - Bad hook input never blocks a call: the hook exits quietly and Claude Code carries on.
@@ -190,6 +192,14 @@ Only the lead delegates. A worker does its one job and reports back; it does not
 - **Agent files.** Every worker is told this in its prompt. `opus-worker` and `architect` also carry `disallowedTools: Agent, Task`; the other workers have a `tools:` list without them.
 - **Hook.** `hooks/guards/one-level-only.py` runs on Bash, Agent and Task. Claude Code adds `agent_id` to the hook input only for a sub-agent's tool calls, so for those calls the hook denies a new sub-agent and any Bash command that starts a worker: `swarm`, `grok-leaf`, `swarm-openai-chat`, `claude -p`, `agy -p`, `gemini -p`, `grok -p`, `codex exec`. A command that only mentions them (`grep swarm`, `echo "claude -p"`) is allowed. Add your own dispatcher names, comma-separated, in `HARNESS_LEAF_WORKERS`. The same file reads agy's hook format, which is how `swarm --setup-host` uses it on leaf machines. The lead's own calls are never touched.
 - **swarm.** Every worker swarm starts gets `SWARM_DEPTH=1` and `SWARM_LEAF=1` (an `agy` worker also gets `AGY_HARNESS_LEAF=1` for the agy harness). Inside such a job, `swarm` exits with code 3 and says "report back to the leader instead", and the hook treats a `claude -p` that swarm started as a worker.
+
+## Status line: which workers run right now (optional)
+
+Claude Code's task row names only its own sub-agents. `hooks/statusline/free_workers.py` prints the session model and every other worker running on this PC, with its age: jobs started by `swarm`, remote ones as `Claude@host`, and one-shot `devin`, `agy`, `grok` or `hermes` runs started by hand. It takes one `ps` snapshot and works on Linux. `install.sh` copies the file but does not touch your status line. To use it, add this to `settings.json`:
+
+```json
+"statusLine": {"type": "command", "command": "python3 ~/.claude/hooks/claude-harness/statusline/free_workers.py"}
+```
 
 ## The wait-loop guard
 

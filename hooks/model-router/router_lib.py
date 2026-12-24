@@ -137,6 +137,7 @@ def classify(text: str, subagent_type: str, routing: dict, head: str = "") -> st
 def worker_name(tier: str, text: str = "", subagent_type: str = "") -> str:
     if subagent_type in {
         "opus-worker",
+        "mythos-worker",
         "architect",
         "code-reviewer",
         "security-reviewer",

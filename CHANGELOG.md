@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-24: a worker for the hardest jobs, status line for running workers
+
+- **`mythos-worker`.** Mythos 5.2 at `xhigh` effort for new designs, hard multi-file code and optimization research. It runs only when the lead names it; no keyword sends a job there, and every other sub-agent stays capped at Opus. Needs a plan with Mythos access.
+- **`opus-worker` effort is `high`** (was `medium`).
+- **Workers save as they go.** `opus-worker`, `architect` and `mythos-worker` are told to write findings to the report or worktree while they work, so a crash or compaction loses little.
+- **Status line.** `hooks/statusline/free_workers.py` lists every worker running on this PC with its age: `swarm` jobs by harness and kind, remote ones as `Claude@host`, and one-shot runs started by hand. Optional; the README has the settings line.
+
+Existing installs: run `install.sh` again. Your own `statusLine` setting is not changed.
+
 ## 2026-12-23: cleaner patches from remote jobs, resume, key redaction, job journal
 
 - **Remote patches hold source only.** The change from a remote edit job no longer brings back build output or tool state. Ignored files, build dirs, nested repos, new binaries and files over 1 MB are left out and listed in `patch_skipped`. The new `patch` block in the swarm config sets the rules. File bytes, including CRLF line endings, survive the trip.

@@ -31,6 +31,7 @@ POST_ORDER = (
     "read",
     "lookup",
     "outsource",
+    "deep",  # ours, not the post's
 )
 
 
@@ -90,6 +91,8 @@ class AgentFileTests(unittest.TestCase):
 
     def test_agent_models_are_latest_aliases(self) -> None:
         for path in sorted((ROOT / "agents").glob("*.md")):
+            if path.name == "mythos-worker.md":
+                continue  # its full id is pinned on purpose and checked against routing.json above
             self.assertIn(agent_front(path)["model"].strip(), {"opus", "sonnet", "haiku"}, path.name)
         self.assertEqual(load_routing()["subagent_model_cap"]["cap_to"], "opus")
 
@@ -288,6 +291,15 @@ class GuardTests(unittest.TestCase):
             },
         )
         self.assertEqual(decision(result)["updatedInput"]["subagent_type"], "opus-worker")
+
+    def test_mythos_worker_runs_only_when_named(self) -> None:
+        for prompt in ("implement the new kernel", "find the grep status", "review this patch"):
+            result = run_hook(GUARD, {"tool_name": "Agent", "cwd": "/tmp",
+                                      "tool_input": {"subagent_type": "mythos-worker", "prompt": prompt}})
+            self.assertEqual(result.stdout.strip(), "", prompt)
+            result = run_hook(GUARD, {"tool_name": "Agent", "cwd": "/tmp",
+                                      "tool_input": {"subagent_type": "general-purpose", "prompt": prompt}})
+            self.assertNotEqual(decision(result)["updatedInput"]["subagent_type"], "mythos-worker")
 
     def test_fable_on_a_builtin_is_capped_at_opus(self) -> None:
         for model in ("fable", "claude-fable-5-2", "mythos"):

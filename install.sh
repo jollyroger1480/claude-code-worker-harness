@@ -107,7 +107,7 @@ say "config dir: $CFG"
 run mkdir -p -- "$STATE"
 
 for f in "$here"/agents/*.md; do place "$f" "$CFG/agents/$(basename -- "$f")"; done
-for f in "$here"/hooks/model-router/* "$here"/hooks/guards/*; do
+for f in "$here"/hooks/model-router/* "$here"/hooks/guards/* "$here"/hooks/statusline/*; do
   [ -f "$f" ] || continue
   rel="${f#"$here/hooks/"}"
   place "$f" "$CFG/hooks/claude-harness/$rel"

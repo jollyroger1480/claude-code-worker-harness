@@ -6,7 +6,8 @@ Code and security review go to the read-only code-reviewer / security-reviewer
 agents. This hook sets subagent_type and strips model, because a versioned model id on the Agent
 tool call is rejected. An unspecified general-purpose spawn goes to
 the read worker (routine-worker) unless the prompt contains OPUS-REASON:. Built-in types (Explore, Plan, fork,
-claude-code-guide, statusline-setup, web-fetch) pass through untouched. The tier is read from
+claude-code-guide, statusline-setup, web-fetch) pass through untouched. mythos-worker runs only when the leader names it; nothing
+is sent there by keyword. The tier is read from
 the description and the top of the prompt first, and hard-thinking work (solve,
 debug, investigate, audit ...) is never sent to the read or lookup worker.
 """
@@ -118,7 +119,7 @@ def main() -> int:
         f"Assigned {name} for {tier}. The model id is on that agent file.",
         updated,
         f"model-router set this sub-agent to {name} ({tier})."
-        + (f" The {model} pick was dropped: that pool is the leader's." if pool_model else "")
+        + (f" The {model} pick was dropped: that pool is the leader's. For a hard job name mythos-worker." if pool_model else "")
         + (" Free lane first, if you set it up: `swarm -k code -C <dir> --edit \"...\"`." if tier == "execution" else ""),
     )
     return 0

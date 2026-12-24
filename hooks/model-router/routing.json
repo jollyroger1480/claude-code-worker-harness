@@ -8,7 +8,8 @@
     {"role": "review", "subagent_types": ["code-reviewer", "security-reviewer"], "model": "opus"},
     {"role": "read", "subagent_types": ["routine-worker"], "model": "sonnet"},
     {"role": "lookup", "subagent_types": ["quick-worker"], "model": "haiku"},
-    {"role": "outsource", "subagent_types": ["lowtier"], "model": "", "lane": "skill"}
+    {"role": "outsource", "subagent_types": ["lowtier"], "model": "", "lane": "skill"},
+    {"role": "deep", "subagent_types": ["mythos-worker"], "model": "claude-mythos-5-2[1m]"}
   ],
   "expensive_markers": ["opus", "fable", "mythos"],
   "reason_token": "OPUS-REASON:",
@@ -18,6 +19,6 @@
   "subagent_model_cap": {
     "pool_markers": ["fable", "mythos"],
     "cap_to": "opus",
-    "why": "Fable and Mythos share one usage pool with a Fable/Mythos leader; sub-agents run on Opus unless the prompt has OPUS-REASON:."
+    "why": "Fable and Mythos share one usage pool with a Fable/Mythos leader. Mythos is used on purpose through mythos-worker; any other sub-agent runs on Opus unless the prompt has OPUS-REASON:."
   }
 }

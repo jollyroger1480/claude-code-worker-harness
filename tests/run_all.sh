@@ -34,6 +34,9 @@ cmp -s hooks/guards/one-level-only.py swarm/leaf_guard.py && ok "swarm/leaf_guar
 step "one-level guard tests"
 if python3 -I tests/test_one_level.py 2>&1 | tail -3; then ok "unittest"; else bad "unittest"; fi
 
+step "status line tests"
+if python3 -I tests/test_free_workers.py 2>&1 | tail -3; then ok "unittest"; else bad "unittest"; fi
+
 step "swarm tests"
 if SWARM_CACHE="$tmp/swarm-cache" python3 -I tests/test_swarm.py 2>&1 | tail -3; then ok "unittest"; else bad "unittest"; fi
 
@@ -83,6 +86,8 @@ echo '{"tool_name":"Agent","tool_input":{"description":"read the log","prompt":"
 echo '{"tool_name":"Bash","agent_id":"a1","tool_input":{"command":"swarm -k code hi"}}' \
   | python3 -I "$h/.claude/hooks/claude-harness/guards/one-level-only.py" \
   | grep -q '"deny"' && ok "installed one-level guard denies a sub-agent swarm call" || bad "installed one-level guard did not deny"
+echo '{"model":{"display_name":"Opus"}}' | HOME="$h" python3 -I "$h/.claude/hooks/claude-harness/statusline/free_workers.py" \
+  | grep -q "^Opus | free workers:" && ok "installed status line prints" || bad "installed status line printed nothing"
 HOME="$h" CLAUDE_CONFIG_DIR='' HARNESS_BIN_DIR="$h/bin" ./install.sh --uninstall >/dev/null || bad "uninstall exit code"
 [ "$(cat "$h/.claude/agents/architect.md")" = "my own architect" ] && ok "backup restored" || bad "backup not restored"
 [ "$(n_hooks)" -eq 1 ] && ok "only the user's own hook remains" || bad "hook count after uninstall: $(n_hooks)"
