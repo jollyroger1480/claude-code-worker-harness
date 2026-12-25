@@ -29,6 +29,7 @@ Every `Agent` (or `Task`) call goes through one PreToolUse hook, `hooks/model-ro
 | Architecture | `architect` | `opus` | `xhigh` | all | design decisions, plan reviews |
 | Review | `code-reviewer`, `security-reviewer` | `opus` | `high` | read-only | review a diff, a patch or a worker's code |
 | Deep | `mythos-worker` | `claude-mythos-5-2[1m]` | `xhigh` | all | the hardest jobs, and only when the lead names it |
+| Everyday code | `sonnet-worker` | `sonnet` | `medium` | all | clear, bounded changes with a check, and only when the lead names it |
 | Read | `routine-worker` | `sonnet` | `low` | read-only | read a document or log and report back |
 | Lookup | `quick-worker` | `haiku` | `low` | read-only | status, grep, where-is questions |
 | Free workers | `swarm` (outside Claude) | whatever you configure | - | per worker | bounded leaf jobs: tests, drafts, summaries, second-opinion reviews |
@@ -38,7 +39,9 @@ Each worker file pins a reasoning effort (`effort:` in its frontmatter, one of `
 
 The worker files use the aliases `opus`, `sonnet` and `haiku`, which Claude Code resolves to the latest model of that family, so they do not go stale when a new version ships. Pin a full model id in the `model:` line if you need a fixed version.
 
-The reviewers and the two cheap workers have a `tools:` line with no Edit or Write, so they cannot change files. The line includes `Skill`, so they can still load skills. The reviewers are told to confirm each finding against the file and drop what they cannot confirm.
+The reviewers and the two cheap workers have a `tools:` line with no Edit or Write, so they cannot change files. The line includes `Skill`, so they can still load skills, and `ToolSearch` with four [tokensave](https://github.com/aovestdipaperino/tokensave) lookup tools for callers and impact.
+
+Every worker file carries the same short tool list (`rg`, `ast-grep`, `fd`, `difft`, `yq`, `scc`, tokensave, `rtk`; coding workers also `sd`). Each is used if installed; otherwise the worker falls back to the plain command. The reviewers are told to confirm each finding against the file and drop what they cannot confirm.
 
 Rules the guard applies:
 
@@ -47,6 +50,7 @@ Rules the guard applies:
 - Hard-thinking words in the job (solve, debug, investigate, audit and similar) are never sent to the read or lookup worker.
 - **Opus cap for shared-pool leaders.** If a spawn asks for a Fable or Mythos model, the pick is dropped (or set to `opus` for built-in types like `Plan`), because those models share one usage pool with a Fable or Mythos lead. `OPUS-REASON:` in the prompt keeps the pick. The markers and the cap live in `subagent_model_cap` in `routing.json`.
 - `mythos-worker` runs only when the lead names it; no keyword sends a job there. It uses the most quota, and it needs a plan with Mythos access: without that, delete `agents/mythos-worker.md` or change its `model:` line.
+- `sonnet-worker` also runs only when the lead names it, because a prompt alone does not show whether a job is easy. It hands back after two failed checks or when the job turns out bigger, and the lead passes it to `opus-worker`.
 - `subagent_type: lowtier` is denied with a message that points Claude to the `lowtier` skill, because that work should not start a Claude sub-agent at all.
 - Built-in types `Explore`, `Plan`, `fork`, `claude-code-guide`, `statusline-setup` and `web-fetch` pass through untouched, apart from the Opus cap.
 - Bad hook input never blocks a call: the hook exits quietly and Claude Code carries on.
@@ -189,7 +193,7 @@ WSL1 notes:
 
 Only the lead delegates. A worker does its one job and reports back; it does not start more workers or sub-agents. If it gets stuck, or the job turns out bigger than the brief, it stops and tells the lead what it found and what it needs. Chains of workers hiring workers burn usage and lose track of the goal.
 
-- **Agent files.** Every worker is told this in its prompt. `opus-worker` and `architect` also carry `disallowedTools: Agent, Task`; the other workers have a `tools:` list without them.
+- **Agent files.** Every worker is told this in its prompt. `opus-worker`, `sonnet-worker`, `mythos-worker` and `architect` carry `disallowedTools: Agent, Task`; the other workers have a `tools:` list without them.
 - **Hook.** `hooks/guards/one-level-only.py` runs on Bash, Agent and Task. Claude Code adds `agent_id` to the hook input only for a sub-agent's tool calls, so for those calls the hook denies a new sub-agent and any Bash command that starts a worker: `swarm`, `grok-leaf`, `swarm-openai-chat`, `claude -p`, `agy -p`, `gemini -p`, `grok -p`, `codex exec`. A command that only mentions them (`grep swarm`, `echo "claude -p"`) is allowed. Add your own dispatcher names, comma-separated, in `HARNESS_LEAF_WORKERS`. The same file reads agy's hook format, which is how `swarm --setup-host` uses it on leaf machines. The lead's own calls are never touched.
 - **swarm.** Every worker swarm starts gets `SWARM_DEPTH=1` and `SWARM_LEAF=1` (an `agy` worker also gets `AGY_HARNESS_LEAF=1` for the agy harness). Inside such a job, `swarm` exits with code 3 and says "report back to the leader instead", and the hook treats a `claude -p` that swarm started as a worker.
 
@@ -200,6 +204,10 @@ Claude Code's task row names only its own sub-agents. `hooks/statusline/free_wor
 ```json
 "statusLine": {"type": "command", "command": "python3 ~/.claude/hooks/claude-harness/statusline/free_workers.py"}
 ```
+
+## Design pass for performance work
+
+The `design-pass` skill is for a performance job where small trims have run out. It fixes the unit of gain, reads earlier results, repairs fast-but-rejected work first, works out the ceiling per benchmark, turns the must-keep list into a differential test and drops a weak idea early. `mythos-worker` is told to follow it.
 
 ## The wait-loop guard
 
@@ -314,4 +322,4 @@ License: MIT.
 
 ## Changes
 
-See [CHANGELOG.md](CHANGELOG.md). Latest: remote workers over ssh, `swarm --setup-host`, an optional proxy forward and a WSL helper; the one-level guard also reads agy's hook format (2026-12-21).
+See [CHANGELOG.md](CHANGELOG.md). Latest: `sonnet-worker`, a shared tool list for every worker and the `design-pass` skill (2026-12-24).

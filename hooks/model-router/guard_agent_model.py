@@ -6,8 +6,8 @@ Code and security review go to the read-only code-reviewer / security-reviewer
 agents. This hook sets subagent_type and strips model, because a versioned model id on the Agent
 tool call is rejected. An unspecified general-purpose spawn goes to
 the read worker (routine-worker) unless the prompt contains OPUS-REASON:. Built-in types (Explore, Plan, fork,
-claude-code-guide, statusline-setup, web-fetch) pass through untouched. mythos-worker runs only when the leader names it; nothing
-is sent there by keyword. The tier is read from
+claude-code-guide, statusline-setup, web-fetch) pass through untouched. mythos-worker and sonnet-worker run only when the leader names
+them; nothing is sent there by keyword. The tier is read from
 the description and the top of the prompt first, and hard-thinking work (solve,
 debug, investigate, audit ...) is never sent to the read or lookup worker.
 """

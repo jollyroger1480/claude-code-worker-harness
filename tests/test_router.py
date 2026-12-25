@@ -32,6 +32,7 @@ POST_ORDER = (
     "lookup",
     "outsource",
     "deep",  # ours, not the post's
+    "code",  # ours, not the post's
 )
 
 
@@ -88,6 +89,21 @@ class AgentFileTests(unittest.TestCase):
             self.assertFalse(tools & {"Edit", "Write", "NotebookEdit"}, name)
             self.assertNotIn("ocr ", (ROOT / "agents" / f"{name}.md").read_text())
             self.assertIn("Skill", tools, name)
+
+    def test_every_worker_has_the_same_tool_list(self) -> None:
+        blocks = set()
+        for path in sorted((ROOT / "agents").glob("*.md")):
+            text = path.read_text()
+            lines = text[text.index("Tools: use these first"):].split("\n\n", 1)[0].splitlines()
+            blocks.add("\n".join(line for line in lines if not line.startswith("- Edits:")).strip())
+        self.assertEqual(len(blocks), 1)
+        block = blocks.pop()
+        for tool in ("when they are installed", "ast-grep", "select:mcp__tokensave__", "rtk"):
+            self.assertIn(tool, block)
+
+    def test_coding_workers_save_state(self) -> None:
+        for name in ("opus-worker", "mythos-worker", "sonnet-worker", "architect"):
+            self.assertIn("compaction", (ROOT / "agents" / f"{name}.md").read_text(), name)
 
     def test_agent_models_are_latest_aliases(self) -> None:
         for path in sorted((ROOT / "agents").glob("*.md")):
@@ -292,14 +308,15 @@ class GuardTests(unittest.TestCase):
         )
         self.assertEqual(decision(result)["updatedInput"]["subagent_type"], "opus-worker")
 
-    def test_mythos_worker_runs_only_when_named(self) -> None:
-        for prompt in ("implement the new kernel", "find the grep status", "review this patch"):
-            result = run_hook(GUARD, {"tool_name": "Agent", "cwd": "/tmp",
-                                      "tool_input": {"subagent_type": "mythos-worker", "prompt": prompt}})
-            self.assertEqual(result.stdout.strip(), "", prompt)
-            result = run_hook(GUARD, {"tool_name": "Agent", "cwd": "/tmp",
-                                      "tool_input": {"subagent_type": "general-purpose", "prompt": prompt}})
-            self.assertNotEqual(decision(result)["updatedInput"]["subagent_type"], "mythos-worker")
+    def test_named_only_workers_are_never_picked_by_keyword(self) -> None:
+        for worker in ("mythos-worker", "sonnet-worker"):
+            for prompt in ("implement the new kernel", "find the grep status", "review this patch"):
+                result = run_hook(GUARD, {"tool_name": "Agent", "cwd": "/tmp",
+                                          "tool_input": {"subagent_type": worker, "prompt": prompt}})
+                self.assertEqual(result.stdout.strip(), "", (worker, prompt))
+                result = run_hook(GUARD, {"tool_name": "Agent", "cwd": "/tmp",
+                                          "tool_input": {"subagent_type": "general-purpose", "prompt": prompt}})
+                self.assertNotEqual(decision(result)["updatedInput"]["subagent_type"], worker)
 
     def test_fable_on_a_builtin_is_capped_at_opus(self) -> None:
         for model in ("fable", "claude-fable-5-2", "mythos"):

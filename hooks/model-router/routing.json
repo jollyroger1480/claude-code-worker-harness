@@ -9,7 +9,8 @@
     {"role": "read", "subagent_types": ["routine-worker"], "model": "sonnet"},
     {"role": "lookup", "subagent_types": ["quick-worker"], "model": "haiku"},
     {"role": "outsource", "subagent_types": ["lowtier"], "model": "", "lane": "skill"},
-    {"role": "deep", "subagent_types": ["mythos-worker"], "model": "claude-mythos-5-2[1m]"}
+    {"role": "deep", "subagent_types": ["mythos-worker"], "model": "claude-mythos-5-2[1m]"},
+    {"role": "code", "subagent_types": ["sonnet-worker"], "model": "sonnet"}
   ],
   "expensive_markers": ["opus", "fable", "mythos"],
   "reason_token": "OPUS-REASON:",

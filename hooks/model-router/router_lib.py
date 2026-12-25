@@ -138,6 +138,7 @@ def worker_name(tier: str, text: str = "", subagent_type: str = "") -> str:
     if subagent_type in {
         "opus-worker",
         "mythos-worker",
+        "sonnet-worker",
         "architect",
         "code-reviewer",
         "security-reviewer",
