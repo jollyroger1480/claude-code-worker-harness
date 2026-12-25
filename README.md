@@ -235,7 +235,7 @@ What it does:
 - Copies agents to `${CLAUDE_CONFIG_DIR:-~/.claude}/agents/`, hooks to `.../hooks/claude-harness/`, skills to `.../skills/`, and `grok-leaf`, `swarm` and `swarm-openai-chat` to `${HARNESS_BIN_DIR:-~/.local/bin}`. The swarm helpers `leaf_guard.py`, `leaf_config.py`, `patch_collect.py` and `wsl_ssh_proxy.py` go to `${XDG_DATA_HOME:-~/.local/share}/swarm/`.
 - Puts the example swarm config at `${XDG_CONFIG_HOME:-~/.config}/swarm/swarm.json` only if you have none. Your own swarm config is never overwritten or removed.
 - An existing file with different content is moved to `<file>.bak.<timestamp>` first. Identical files are skipped, so running it again is safe.
-- Adds the three hook entries from `settings.example.json` to your `settings.json` (after a backup) only if they are not there yet, plus `autoCompactEnabled` and `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW` only if you have not set them. A value you already have is never changed. Permissions are never changed; the ones in `settings.example.json` are examples to copy by hand if you want them.
+- Adds the four hook entries from `settings.example.json` to your `settings.json` (after a backup) only if they are not there yet, plus `autoCompactEnabled` and `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW` only if you have not set them. A value you already have is never changed. Permissions are never changed; the ones in `settings.example.json` are examples to copy by hand if you want them.
 - `--no-settings` skips `settings.json` so you can merge it yourself. `--no-grok-lane` skips `grok-leaf`. `--no-swarm` skips `swarm`.
 - `./install.sh --uninstall` removes what it installed, puts the backups back and takes its hook entries out of `settings.json`. The auto-compact settings and your swarm config stay.
 

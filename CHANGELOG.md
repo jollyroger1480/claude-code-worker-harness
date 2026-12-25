@@ -5,6 +5,7 @@
 - **`sonnet-worker`.** Sonnet at `medium` effort for clear, bounded code changes with a check that proves them. It runs only when the lead names it, and hands back after two failed checks or when the job turns out bigger.
 - **Tool list.** Every worker file names the same tools (`rg`, `ast-grep`, `fd`, `difft`, `yq`, `scc`, tokensave with its ToolSearch load line, `rtk`; coding workers also `sd`), each used if installed, else the plain command. The read-only workers' `tools:` lines gain `ToolSearch` and four tokensave lookups.
 - **`design-pass` skill.** A method for performance work when small trims have run out. `mythos-worker` follows it.
+- **README.** The installer adds four hook entries, not three.
 - **Tests.** Router tests cover the named-only rule for both workers, the shared tool list and the save-as-you-go line.
 
 Existing installs: run `install.sh` again.
