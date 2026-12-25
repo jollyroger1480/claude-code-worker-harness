@@ -34,6 +34,13 @@ cmp -s hooks/guards/one-level-only.py swarm/leaf_guard.py && ok "swarm/leaf_guar
 step "one-level guard tests"
 if python3 -I tests/test_one_level.py 2>&1 | tail -3; then ok "unittest"; else bad "unittest"; fi
 
+step "wait guard tests"
+if python3 -m pytest --version >/dev/null 2>&1; then
+  if python3 -m pytest -q -p no:cacheprovider tests/test_wait_guard.py 2>&1 | tail -3; then ok "pytest"; else bad "pytest"; fi
+else
+  echo "skip: pytest not installed"
+fi
+
 step "status line tests"
 if python3 -I tests/test_free_workers.py 2>&1 | tail -3; then ok "unittest"; else bad "unittest"; fi
 

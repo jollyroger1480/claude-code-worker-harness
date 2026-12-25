@@ -211,7 +211,7 @@ The `design-pass` skill is for a performance job where small trims have run out.
 
 ## The wait-loop guard
 
-`hooks/guards/no-self-matching-wait-loops.py` blocks a Bash command that waits on `pgrep -f` or `pkill -f` with a pattern that also matches the waiting shell itself. Such a loop never ends, because it keeps finding its own command line. The hook suggests waiting on a PID or using the bracket trick (`[m]yjob.py`).
+`hooks/guards/no-self-matching-wait-loops.py` blocks a Bash command that waits on `pgrep -f` or `pkill -f` with a pattern that also matches the waiting shell itself. Such a loop never ends, because it keeps finding its own command line. The hook suggests waiting on a PID or using the bracket trick (`[m]yjob.py`). It also refuses a foreground `sleep` of 10 seconds or more in the main session (workers, background runs and detached jobs may sleep; `HARNESS_ALLOW_SLEEP=1` before the command lets one through).
 
 ## Requirements
 

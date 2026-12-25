@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-25: the wait guard also stops long foreground sleeps
+
+- **`no-self-matching-wait-loops.py`** refuses a foreground `sleep` of 10 seconds or more in the main session and names the better ways (background run, Monitor). Sub-agents, swarm workers, background runs and detached jobs may sleep; `HARNESS_ALLOW_SLEEP=1` before the command lets one through.
+- Text a heredoc writes to a file is no longer read as a command, so a script or a doc with such a loop in it can be written.
+
+Existing installs: run `install.sh` again.
+
 ## 2026-12-24: sonnet-worker, one tool list for every worker, design-pass skill
 
 - **`sonnet-worker`.** Sonnet at `medium` effort for clear, bounded code changes with a check that proves them. It runs only when the lead names it, and hands back after two failed checks or when the job turns out bigger.
